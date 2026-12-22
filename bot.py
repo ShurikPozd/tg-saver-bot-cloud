@@ -57,6 +57,7 @@ import share_summary
 import bookmarks
 import savelinks
 import extbackup
+import extsync
 import ytqueue
 import ytvideo
 import categorizer as _cat
@@ -10142,6 +10143,8 @@ async def health_http() -> None:
     app.router.add_options("/api/backup", handler_options)
     app.router.add_post("/api/yq-sync", handler_api_yq_sync)
     app.router.add_options("/api/yq-sync", handler_options)
+    app.router.add_post("/api/ext-sync", handler_api_ext_sync)
+    app.router.add_options("/api/ext-sync", handler_options)
     app.router.add_post("/api/weekly-report", handler_api_weekly_report)
     app.router.add_options("/api/weekly-report", handler_options)
     ytqueue.register(app, owner=_cached_owner, check_init_data=webarchive.check_init_data,
@@ -10947,6 +10950,58 @@ async def handler_api_yq_sync(request):
     snap = ytqueue.load()
     want = bool(rev) and (not snap or snap.get("rev") != rev)
     return reply({"ok": True, "marks": ytqueue.marks_list(ytqueue.load_marks()), "want": want})
+
+
+EXT_SYNC_LIMIT = (120, 600)   # на все компьютеры вместе: не больше 120 запросов за 10 минут
+_ext_sync_hits: list[float] = []
+
+
+async def handler_api_ext_sync(request):
+    """POST /api/ext-sync: общая очередь и заметки расширения на нескольких компьютерах.
+    ?have=<rev> без тела — узнать, есть ли новое: {ok, rev, state?} (state — base64 от gzip).
+    ?base=<rev> и gzip в теле — записать поверх base: {ok, rev} или 409 {rev, state}."""
+    from aiohttp import web
+
+    cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Sec-Token",
+    }
+
+    def reply(payload, status=200):
+        return web.json_response(payload, status=status, headers=cors)
+
+    token = request.headers.get("X-Sec-Token", "")
+    if not EXT_SECRET or not hmac.compare_digest(token.encode("utf-8"), EXT_SECRET.encode("utf-8")):
+        return reply({"error": "forbidden", "code": "forbidden"}, 403)
+    if (request.content_length or 0) > extsync.MAX_BODY:
+        return reply({"error": "Состояние слишком большое", "code": "too_large"}, 413)
+    raw = await ytvideo.read_limited(request.content, extsync.MAX_BODY)
+    if raw is None:
+        return reply({"error": "Состояние слишком большое", "code": "too_large"}, 413)
+    write = "base" in request.query
+    if write:
+        bad = extsync.check_body(raw)
+        if bad:
+            return reply({"error": bad, "code": "bad_request"}, 400)
+    owner = _cached_owner()
+    if not owner:
+        return reply({"error": "Бот не знает владельца архива (OWNER_ID)", "code": "no_owner"}, 503)
+    now = time.time()
+    n, window = EXT_SYNC_LIMIT
+    _ext_sync_hits[:] = [t for t in _ext_sync_hits if now - t < window]
+    if len(_ext_sync_hits) >= n:
+        return reply({"error": "Слишком часто", "code": "rate", "retryAfter": int(window - (now - _ext_sync_hits[0])) + 1}, 429)
+    _ext_sync_hits.append(now)
+    _activate_user(owner)
+    if not write:
+        return reply(extsync.pull(str(request.query.get("have") or "")[:40]))
+    # между чтением и записью нет await — два компьютера не запишут одновременно
+    out, status = extsync.push(str(request.query.get("base") or "")[:40], raw, now)
+    if status == 200:
+        logger.info("ext-sync: состояние %s КБ", len(raw) // 1024)
+        _yq_backup_soon()
+    return reply(out, status)
 
 
 def _yq_buttons(uid: int) -> list:
