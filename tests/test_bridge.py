@@ -64,16 +64,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(r["out"][0]["op"], "new")
         self.assertIn("Сервис", r["out"][0]["text"])
         datas = [b.get("d") for row in r["out"][0]["rows"] for b in row]
-        self.assertIn("svc_order", datas)
+        self.assertIn("svc_more", datas)
         self.assertEqual(self.fake.real, [])                               # в Telegram ничего не ушло
 
     def test_settings_toggle_edits_same_card(self):
         r = self.call(kind="cmd", name="settings")
         card = r["out"][-1]
-        btn = next(b for row in card["rows"] for b in row if b.get("d", "").startswith("settoggle|daily_read"))
-        before = db.get_setting("daily_read", "1")
+        btn = next(b for row in card["rows"] for b in row if b.get("d", "").startswith("settoggle|night_recat"))
+        before = db.get_setting("night_recat", "1")
         r2 = self.call(kind="cb", data=btn["d"], src=card["id"])
-        self.assertNotEqual(db.get_setting("daily_read", "1"), before)
+        self.assertNotEqual(db.get_setting("night_recat", "1"), before)
         self.assertTrue(any(m["op"] == "edit" and m["id"] == card["id"] for m in r2["out"]))
         self.assertEqual(self.fake.real, [])
 

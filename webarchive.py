@@ -134,12 +134,6 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
     priv_cats = db.private_categories() if hide_priv else set()
     arts = db.articles_brief()
     favs = set(db.favorites()) if not scope else set()
-    cls = {}
-    if not scope and _EDIT.get("checklists"):
-        try:
-            cls = {int(k): v for k, v in _EDIT["checklists"]().items() if isinstance(v, dict) and v.get("items")}
-        except Exception:
-            cls = {}
     for r in db.items_for_smart_search():
         if scope and r["category"] not in groups:
             continue
@@ -160,7 +154,6 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
             "dd": (dead or {}).get(r["id"], "") if not scope else "",
             "fl": postctx.is_foreign(stored or ""),
             "cm": (r.get("comment") or "")[:2000] if not scope else "",
-            "ck": [sum(1 for x in cls[r["id"]]["items"] if x[1]), len(cls[r["id"]]["items"])] if r["id"] in cls else 0,
         })
     folders = db.get_folder_paths()
     if hide_priv:
@@ -727,17 +720,6 @@ def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_us
             return web.json_response({"done": edit["trash"](ids)})
         if op == "bm_import" and edit.get("bm_import"):
             return web.json_response(await asyncio.to_thread(edit["bm_import"], str(body.get("tok") or "")[:20]))
-        if op == "checklist" and ids and edit.get("checklist"):
-            cl = await edit["checklist"](ids[0], bool(body.get("fresh")))
-            return web.json_response({"cl": cl, "error": "" if cl is not None else "Бесплатный ИИ сейчас занят — попробуй чуть позже"})
-        if op == "check" and ids and edit.get("check"):
-            try:
-                idx = int(body.get("idx"))
-            except (TypeError, ValueError):
-                raise web.HTTPBadRequest()
-            return web.json_response({"cl": edit["check"](ids[0], idx, bool(body.get("on")))})
-        if op == "checklist_send" and ids and edit.get("checklist_send"):
-            return web.json_response({"ok": bool(edit["checklist_send"](uid, ids[0]))})
         if op == "weblink":
             return web.json_response({"link": archive_link(uid)})
         if op == "coll" and edit.get("coll"):
@@ -962,10 +944,7 @@ h1{font-size:22px;margin:0;white-space:nowrap}
 .search{flex:1;display:flex;gap:8px;min-width:0}
 .search input{flex:1;min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--bg);font-size:17px}
 .qwrap{flex:1;min-width:0;position:relative;display:flex}
-.qwrap input{width:100%;padding-right:48px}
-.imgbtn{position:absolute;right:4px;top:50%;transform:translateY(-50%);border:0;background:none;font-size:22px;padding:6px 8px;
-  cursor:pointer;border-radius:10px;line-height:1}
-.imgbtn:hover{background:var(--chip)}
+.qwrap input{width:100%}
 .btn{border:0;border-radius:12px;padding:12px 16px;background:var(--chip);cursor:pointer;white-space:nowrap}
 .btn.primary{background:var(--accent);color:var(--accent-ink);font-weight:600}
 .chips{display:flex;gap:8px;max-width:1600px;margin:10px auto 0}
@@ -1031,7 +1010,6 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .dlg h2{font-size:19px;margin:0 0 8px}
 .dlg .full{white-space:pre-wrap;margin:10px 0}
 .dlg .full a{color:var(--accent)}
-.dlg .ai{background:var(--chip);border-radius:12px;padding:10px 12px;white-space:pre-wrap;font-size:15px}
 .dlg .trbtn{margin:0 0 10px}
 .dlg .trx{background:var(--chip);border-radius:12px;padding:10px 12px;margin:0 0 10px}
 .dlg .dead{background:#5a2a2a;color:#ffd7d7;border-radius:12px;padding:10px 12px;margin:0 0 10px;font-size:15px}
@@ -1082,19 +1060,6 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   background:var(--chip);border:1px solid var(--line);border-left:4px solid var(--accent);
   border-radius:12px;padding:10px 12px;margin:0 0 12px;cursor:pointer}
 .notebox{display:grid;gap:8px;margin:0 0 12px}
-.ckbox{background:var(--chip);border-radius:14px;padding:10px 12px;margin:0 0 12px;display:grid;gap:2px}
-.ckhead{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:0 0 4px}
-.ckhead b{font-size:17px}.ckn{color:var(--muted);font-size:14px;white-space:nowrap}
-.ckg{font-weight:600;color:var(--muted);font-size:14px;margin:8px 0 2px}
-.ckrow{display:flex;align-items:flex-start;gap:10px;width:100%;text-align:left;background:transparent;border:0;color:var(--ink);
-  font:inherit;font-size:16px;line-height:1.35;padding:8px 4px;border-radius:10px;cursor:pointer}
-.ckrow:hover{background:var(--panel)}
-.ckm{flex:0 0 24px;height:24px;border:2px solid var(--muted);border-radius:7px;display:flex;align-items:center;justify-content:center;
-  font-weight:700;font-size:15px;color:var(--accent-ink)}
-.ckrow.on .ckm{background:var(--accent);border-color:var(--accent)}
-.ckrow.on .ckt{text-decoration:line-through;color:var(--muted)}
-.ckbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}.ckbtns .btn{flex:1 1 auto}
-.ckempty{font-size:15px;line-height:1.4}
 .notebox textarea{width:100%;min-height:96px;resize:vertical;padding:10px 12px;border:1px solid var(--line);border-radius:12px;
   background:var(--bg);color:var(--ink);font:inherit;font-size:16px;line-height:1.45}
 .notebox .nbtns{display:flex;gap:8px;flex-wrap:wrap}
@@ -1354,8 +1319,7 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
     <button class="btn menubtn" id="menubtn" hidden>☰ Меню</button>
     <button class="btn fsbtn" id="fsbtn" hidden title="Во весь экран">⛶</button>
     <form class="search" id="sform">
-      <span class="qwrap"><input id="q" type="search" placeholder="Поиск по архиву" autocomplete="off">
-      <button class="imgbtn" type="button" id="imgbtn" title="Найти по картинке: выбери фото — покажу его и похожие">🖼️</button></span>
+      <span class="qwrap"><input id="q" type="search" placeholder="Поиск по архиву" autocomplete="off"></span>
       <input type="file" id="imgfile" accept="image/*" hidden>
       <button class="btn primary" type="button" id="smart" title="ИИ поймёт описание своими словами">🤖 По смыслу</button>
     </form>
@@ -1374,8 +1338,7 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
         <button class="btn freset" id="freset">✖ Сбросить</button></div>
     </div>
     <div class="crumbrow"><p class="crumb" id="crumb"></p>
-      <span class="crumbacts"><button class="btn" id="deckbtn" hidden>🃏 По одному</button>
-      <button class="btn" id="foldbtn" hidden>⋯ Папка</button>
+      <span class="crumbacts"><button class="btn" id="foldbtn" hidden>⋯ Папка</button>
       <button class="btn" id="selbtn" hidden>☑️ Выбрать</button></span></div>
     <div class="note" id="note" hidden></div>
     <div class="grid" id="grid"></div>
@@ -1390,7 +1353,7 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
     <button class="pnote" id="dnote" hidden title="Изменить заметку"></button><div class="full" id="dtext"></div>
     <button class="btn trbtn" id="dtr" hidden>🌐 Перевести на русский</button><div class="full trx" id="dtrx" hidden></div>
     <div class="dead" id="ddead" hidden></div>
-    <div class="ai" id="dai" hidden></div>
+    <details class="art" id="dai" hidden><summary>👁 Что увидел ИИ</summary><div class="full" id="daix"></div></details>
     <details class="art" id="dart" hidden><summary id="dartt">📄 Текст статьи</summary>
       <span class="artbtns"><button class="btn primary" id="dread">📖 Читать</button>
       <button class="btn" id="dbrief">🧠 Кратко по-русски</button></span><div class="full" id="dbriefx" hidden></div>
@@ -1400,11 +1363,11 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
     <button class="btn" id="dclose">Закрыть</button></div>
   <div class="editrow" id="editrow" hidden>
     <button class="btn" id="emove">📂 Перенести</button><button class="btn" id="eren">✏️ Название</button>
-    <button class="btn" id="erem">⏰ Напомнить</button><button class="btn" id="etrash">🗑 В корзину</button>
-    <button class="btn" id="eunlock" hidden>🔓 Снять замок</button>
-    <button class="btn" id="enote">📝 Заметка</button><button class="btn" id="esimi">🖼 Похожие</button>
-    <button class="btn" id="eck">☑️ Список</button><button class="btn" id="ecol">🧩 В подборку</button>
-    <button class="btn" id="eall">⋯ Все действия</button>
+    <button class="btn" id="erem">⏰ Напомнить</button><button class="btn" id="ecol">🧩 В подборку</button>
+    <button class="btn" id="etrash">🗑 В корзину</button><button class="btn" id="eunlock" hidden>🔓 Снять замок</button>
+    <button class="btn" id="emore">⋯ Ещё</button>
+    <button class="btn" id="enote" hidden>📝 Заметка</button><button class="btn" id="esimi" hidden>🖼 Похожие</button>
+    <button class="btn" id="eall" hidden>⋯ Все действия</button>
   </div>
 </div></dialog>
 <dialog id="pick" class="picker"><div class="dlg"><div class="body">
@@ -1468,7 +1431,7 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
     Или напиши заметку — бот сам разложит её по папкам.</p>
   <textarea id="addt" rows="5" placeholder="https://… или текст заметки"></textarea>
   <div class="addres" id="addres" hidden></div>
-  <div class="bmbox" id="bmbox"><b>📥 Закладки из браузера</b>
+  <div class="bmbox" id="bmbox" hidden><b>📥 Закладки из браузера</b>
     <p class="addhint">В браузере: Закладки → Диспетчер закладок → ⋮ → «Экспортировать закладки» (файл .html). Выбери этот файл —
       бот сохранит ссылки с теми же папками и пропустит то, что уже есть.</p>
     <button class="btn" id="bmpick" type="button">📂 Выбрать файл закладок</button>
@@ -1541,9 +1504,6 @@ function renderTree(box){
     nb.onclick=()=>{$("sheet").classList.remove("open");colNew()};box.append(nb)}
   if(nd){const db_=el("button","node"+(sel.kind==="dead"?" on":""));db_.append(fx("🪦 Умершие ссылки"),el("span","n",nd));
     db_.onclick=()=>pick("dead","");box.append(db_)}
-  // 🏷 Темы: игры, тайтлы, бренды — по всем папкам сразу
-  const tc={};D.items.forEach(i=>(i.tp||[]).forEach(t=>tc[t]=(tc[t]||0)+1));
-  const top=Object.entries(tc).filter(([,n])=>n>=2).sort((a,b)=>b[1]-a[1]).slice(0,25);
   const walk=(n,parent)=>{
     Object.values(n.folders).sort((a,b)=>b.count-a.count).forEach(f=>{
       const b=el("button","node"+(sel.kind==="folder"&&sel.val===f.path?" on":""));
@@ -1558,9 +1518,6 @@ function renderTree(box){
     });
   };
   walk(tree(),box);
-  if(top.length){box.append(el("div","sidehead","🏷 Темы"));
-    top.forEach(([t,n])=>{const b=el("button","node"+(sel.kind==="topic"&&sel.val===t?" on":""));
-      b.append(`🏷 ${t}`,el("span","n",n));b.onclick=()=>pick("topic",t);box.append(b)})}
 }
 function pick(kind,val){sel={kind,val};$("sheet").classList.remove("open");apply();window.scrollTo({top:0})}
 function inSel(i){
@@ -1587,7 +1544,6 @@ function apply(){
   $("empty").hidden=arr.length>0;
   $("foldbtn").hidden=!CAN_EDIT||!(sel.kind==="folder"||sel.kind==="cat"||sel.kind==="col");
   $("foldbtn").textContent=fx(sel.kind==="col"?"⋯ Подборка":"⋯ Папка");
-  $("deckbtn").hidden=!CAN_EDIT||!arr.length;
   renderTree($("side"));renderTree($("sheettree"));more();
 }
 function card(i){
@@ -1625,7 +1581,7 @@ vchip.onclick=()=>{const k=VIEWS.findIndex(x=>x[0]===VIEW);VIEW=VIEWS[(k+1)%VIEW
 viewApply();
 function more(){const g=$("grid");list.slice(shown,shown+PAGE).forEach(i=>g.append(card(i)));shown+=PAGE;$("more").hidden=shown>=list.length}
 function openCard(i){
-  $("renbox")?.remove();$("rembox")?.remove();noteStop();$("notebox")?.remove();$("ckbox")?.remove();
+  $("renbox")?.remove();$("rembox")?.remove();noteStop();$("notebox")?.remove();
   const img=$("dimg");img.textContent="";
   if(["photo","video","animation","video_note","document","audio"].includes(i.t)||(/https?:\/\//.test(i.x||"")&&!SHARE_MODE)){
     const im=new Image();im.src=`${BASE}thumb/${i.id}.jpg${i.t==="photo"?"?big=1":""}`;im.alt="";im.onerror=()=>im.remove();img.append(im)}
@@ -1633,9 +1589,8 @@ function openCard(i){
   $("dmeta").textContent=fx(`${icon(i.c,"📦")} ${i.c} · ${dateRu(i.d)}${i.ch?" · 📡 "+i.ch:""}${i.tg?" · "+i.tg:""}${(i.tp||[]).length?" · 🏷 "+i.tp.join(", "):""} · #${i.id}`);
   renderText($("dtext"),i.x&&i.x!==i.s?i.x:"");
   noteShow(i);
-  if(i.ck&&CAN_EDIT)setTimeout(()=>{if(cur===i)ckLoad(i,false)},0);
-  $("dai").hidden=!i.v;$("dai").textContent=i.v?"👁 Что увидел ИИ:\n"+i.v:"";
-  $("dtr").hidden=!(i.fl&&CAN_EDIT);$("dtr").disabled=false;$("dtr").textContent=fx("🌐 Перевести на русский");
+  $("dai").hidden=!i.v;$("dai").open=false;$("daix").textContent=i.v||"";
+  editMore=false;$("dtr").disabled=false;$("dtr").textContent=fx("🌐 Перевести на русский");
   $("dtrx").hidden=true;$("dtrx").textContent="";
   $("ddead").hidden=!i.dd;$("ddead").textContent=i.dd?fx(`🪦 Ссылка больше не открывается (с ${i.dd})`+(i.ar?" — но текст статьи сохранён, он ниже":"")):"";
   const da=$("dart");da.hidden=!i.ar;da.open=false;da.dataset.id=i.id;da.dataset.ok="";
@@ -1719,6 +1674,7 @@ async function api(op,body){
   body:JSON.stringify(body)});if(!r.ok)throw new Error(r.status);return r.json()}
 function catLabel(c){const g=(D.groups[c]||"").split("/").filter(Boolean);
   if(g[g.length-1]===c)g.pop();return [...g,c].join(" / ")}
+let editMore=false;
 function editFit(){const row=$("editrow");if(row.hidden)return;
   const vis=[...row.children].filter(b=>!b.hidden);vis.forEach(b=>b.style.gridColumn="");if(!vis.length)return;
   const cols=matchMedia("(max-width: 480px)").matches?2:4,r=vis.length%cols;   // как в CSS .editrow
@@ -1728,9 +1684,9 @@ function renderEdit(){
   const row=$("editrow");row.hidden=!CAN_EDIT;if(!CAN_EDIT||!cur)return;
   $("etrash").textContent="🗑 В корзину";$("etrash").classList.remove("danger");
   // заблокированный пост (замок ставит и автозамок после ручного переноса) — сначала «🔓 Снять замок»
-  ["emove","eren","etrash"].forEach(id=>$(id).hidden=!!cur.l);$("eunlock").hidden=!cur.l;$("eall").hidden=false;$("esimi").hidden=false;
+  ["emove","eren","etrash"].forEach(id=>$(id).hidden=!!cur.l);$("eunlock").hidden=!cur.l;
+  ["enote","esimi","eall"].forEach(id=>$(id).hidden=!editMore);$("emore").textContent=fx(editMore?"‹ Меньше":"⋯ Ещё");$("dtr").hidden=!(cur.fl&&editMore);
   $("enote").textContent=fx(cur.cm?"📝 Изменить заметку":"📝 Заметка");
-  if(!$("eck").disabled)$("eck").textContent=fx(cur.ck?`☑️ Список ${cur.ck[0]}/${cur.ck[1]}`:"☑️ Список");
   const nc=Object.values(D.cols||{}).filter(c=>c.ids.includes(cur.id)).length;
   $("ecol").textContent=fx(nc?`🧩 В подборках: ${nc}`:"🧩 В подборку");
   editFit()
@@ -1784,16 +1740,16 @@ $("dbrief").onclick=async()=>{if(!cur)return;const b=$("dbrief"),x=$("dbriefx");
   catch(e){x.hidden=false;x.textContent="Не вышло: "+e.message}
   finally{b.disabled=false;b.textContent="🧠 Кратко по-русски"}};
 // ── ☰ Меню: все разделы и экраны бота ──
-const SECTIONS=[["cmd","service","🛠️","Сервис"],["cmd","settings","⚙️","Настройки"],["cmd","assistant","🤖","Помощник"],
-  ["app","ask","❓","Спросить"],["app","deck","📥","Новые посты"],["cb","reminders","⏰","Напоминания"],["cmd","trash","🗑️","Корзина"],
-  ["cmd","dups","🔁","Дубли"],["cb","shares","🔗","Мои ссылки"],["cmd","fav","⭐","Избранное"],
-  ["cb","tags_section","🔖","Теги"],["cmd","topics","🏷️","Темы"],["cb","svc_order","🗂️","Порядок"],
-  ["cb","chrules","📡","Каналы"],["cb","locked_list","🔒","Заблокированные"],["cmd","pending","📬","Вопросы бота"],
-  ["cmd","read","📖","Что почитать"],["cmd","deals","🎮","Скидки"],["cmd","anime","📺","Новые серии"],
-  ["cmd","releases","⬆️","Программы"],["cmd","month","🗓️","Итоги месяца"],["app","stats","📊","Статистика"],
-  ["app","clean","🧹","Уборка"],["app","cal","📅","Календарь"],["app","home","📲","На экран"],
-  ["app","offline","📴","Без интернета"],["cb","clipinfo","📌","Для браузера"],["cb","colls","🧩","Подборки"],
-  ["cmd","limits","🔋","Лимиты ИИ"],["cmd","export","💾","Копия архива"],["cmd","help","ℹ️","Помощь"]];
+const SECTIONS=[["app","ask","❓","Спросить"],["cmd","assistant","🤖","Помощник"],["cb","reminders","⏰","Напоминания"],
+  ["cmd","fav","⭐","Избранное"],["cb","colls","🧩","Подборки"],["cb","tags_section","🔖","Теги"],
+  ["cmd","dups","🔁","Дубли"],["app","clean","🧹","Уборка"],["cmd","trash","🗑️","Корзина"],
+  ["cmd","pending","📬","Вопросы бота"],["app","offline","📴","Без интернета"],["cb","clipinfo","📌","Для браузера"],
+  ["cmd","export","💾","Копия архива"],["cmd","settings","⚙️","Настройки"],["cmd","help","ℹ️","Помощь"],["more","","⋯","Ещё"]];
+// редкое — за плиткой «⋯ Ещё»
+const MORE=[["app","deck","📥","Новые посты"],["cmd","topics","🏷️","Темы"],["app","cal","📅","Календарь"],
+  ["app","img","🖼️","По картинке"],["app","stats","📊","Статистика"],["cb","svc_order","🗂️","Порядок"],
+  ["cb","chrules","📡","Каналы"],["cb","locked_list","🔒","Заблокированные"],["cb","shares","🔗","Мои ссылки"],
+  ["app","bm","📑","Закладки"],["app","home","📲","На экран"],["cmd","limits","🔋","Лимиты ИИ"],["back","","‹","Назад"]];
 // последняя плитка дотягивается до конца ряда — без «дырки» справа внизу
 function secsFit(){const s=$("secs"),n=s.childElementCount;if(!n)return;const cols=matchMedia("(min-width: 901px)").matches?4:3;
   const r=n%cols;s.lastElementChild.style.gridColumn=r?`span ${cols-r+1}`:""}
@@ -1803,16 +1759,19 @@ let botDirty=false,botBusy=false;
 function botPage(p){const onSecs=p==="secs";$("secs").hidden=!onSecs;$("botmsgs").hidden=onSecs;
   const b=$("botsec"),has=$("botmsgs").childElementCount>0;
   b.hidden=onSecs&&!has;b.textContent=onSecs?"↩ К экрану":"▦ Разделы";b.dataset.to=onSecs?"msgs":"secs";
-  $("bottitle").textContent=onSecs?"☰ Меню":"☰ Меню";$("botscroll").scrollTop=0}
+  $("bottitle").textContent=fx(onSecs&&$("secs").dataset.more?"⋯ Ещё":"☰ Меню");$("botscroll").scrollTop=0}
 function botSection(body,label){$("botmsgs").textContent="";botPage("msgs");botCall(body,null,label)}
-function botOpen(page){$("botp").hidden=false;if(TG)TG.BackButton.show();if(!$("secs").childElementCount){
-  SECTIONS.forEach(([k,v,ic,l])=>{const b=el("button","tile");b.append(el("span","ic",ic),el("span","lb",l));
-    b.onclick=()=>{if(k==="app"){botClose();
-        if(v==="deck")openDeck(D.items.filter(i=>i.nw),"📥 Новые посты",true);else if(v==="clean")openClean();
-        else if(v==="cal")openCal();else if(v==="home")addHome();else if(v==="ask")openAsk();else if(v==="offline")openOffline();else openStats();return}
-      botSection(k==="cmd"?{kind:"cmd",name:v}:{kind:"cb",data:v},ic+" "+l)};$("secs").append(b)});secsFit()}
+function botOpen(page){$("botp").hidden=false;if(TG)TG.BackButton.show();if(!$("secs").childElementCount)secsDraw(SECTIONS);
   botPage(page||"secs")}
-function botClose(){if(rec){rec.ondataavailable=null;rec.onstop=()=>{};try{rec.stop()}catch(e){}
+function secsDraw(list){const g=$("secs");g.textContent="";g.dataset.more=list===MORE?"1":"";
+  list.forEach(([k,v,ic,l])=>{const b=el("button","tile");b.append(el("span","ic",ic),el("span","lb",l));
+    b.onclick=()=>{if(k==="more"||k==="back"){secsDraw(k==="more"?MORE:SECTIONS);botPage("secs");return}
+      if(k==="app"){botClose();
+        if(v==="deck")openDeck(D.items.filter(i=>i.nw),"📥 Новые посты",true);else if(v==="clean")openClean();
+        else if(v==="cal")openCal();else if(v==="home")addHome();else if(v==="ask")openAsk();else if(v==="offline")openOffline();
+        else if(v==="img")$("imgfile").click();else if(v==="bm")openAdd(true);else openStats();return}
+      botSection(k==="cmd"?{kind:"cmd",name:v}:{kind:"cb",data:v},ic+" "+l)};g.append(b)});secsFit()}
+function botClose(){$("secs").textContent="";if(rec){rec.ondataavailable=null;rec.onstop=()=>{};try{rec.stop()}catch(e){}
     try{rec.stream.getTracks().forEach(x=>x.stop())}catch(e){}rec=null;clearInterval(recT);$("mic").classList.remove("rec");$("mic").textContent=fx("🎙️")}
   $("botp").hidden=true;if(TG&&!$("dlg").open)TG.BackButton.hide();
   if(botDirty){botDirty=false;reloadData()}}
@@ -1961,7 +1920,6 @@ $("dkdel").onclick=()=>deckAct("dl");$("dkskip").onclick=()=>deckAct("sk");
 addEventListener("keydown",e=>{if($("deck").hidden||$("pick").open||e.repeat)return;
   const k={ArrowRight:"ok",ArrowLeft:"mv",ArrowUp:"fv",ArrowDown:"dl"," ":"sk"}[e.key];if(k){e.preventDefault();deckAct(k)}
   else if(e.key==="Escape")closeDeck()});
-$("deckbtn").onclick=()=>openDeck(list,"🃏 "+$("crumb").textContent.split(" · ")[0],sel.kind==="new");
 
 // 📊 Статистика: графики по архиву (одна серия — один цвет, подсказка при наведении)
 function tipOn(node,text){node.addEventListener("pointerenter",e=>{const t=$("ctip");t.textContent=fx(text);t.hidden=false});
@@ -2151,7 +2109,8 @@ addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("askp").hidden&&!$("dlg")
 $("statx").onclick=()=>{$("statp").hidden=true;$("ctip").hidden=true;if(TG&&!$("dlg").open&&$("botp").hidden)TG.BackButton.hide()};
 
 // ➕ Добавить: ссылка или заметка
-$("fab").onclick=()=>{$("addres").hidden=true;$("bmres").hidden=true;$("addt").value="";$("addd").showModal();$("addt").focus();
+$("fab").onclick=()=>openAdd(false);
+function openAdd(bm){$("bmbox").hidden=!bm;$("addres").hidden=true;$("bmres").hidden=true;$("addt").value="";$("addd").showModal();$("addt").focus();
   if(TG)TG.BackButton.show()};
 $("addx").onclick=()=>$("addd").close();
 // 📥 закладки браузера
@@ -2239,9 +2198,8 @@ $("dtr").onclick=async()=>{if(!cur)return;const me=cur,b=$("dtr"),x=$("dtrx");b.
     if(j.text){renderText(x,"🌐 Перевод:\n"+j.text);b.hidden=true}else x.textContent="Бесплатный ИИ сейчас занят — попробуй чуть позже."}
   catch(e){x.hidden=false;x.textContent="Не вышло: "+e.message}finally{b.disabled=false;if(!b.hidden)b.textContent=fx("🌐 Перевести на русский")}};
 // 🖼 поиск по картинке
-$("imgbtn").onclick=()=>$("imgfile").click();
 $("imgfile").onchange=async()=>{const f=$("imgfile").files[0];$("imgfile").value="";if(!f)return;
-  const b=$("imgbtn");b.disabled=true;b.textContent="⏳";
+  toast("🖼️ Ищу по картинке…");
   try{const r=await fetch(BASE+"imgsearch",{method:"POST",headers:{"Content-Type":f.type||"image/jpeg"},body:f});
     const j=await r.json();if(j.error){toast(j.error);return}
     const known=new Set(D.items.map(i=>i.id)),its=j.items.filter(x=>known.has(x.id));
@@ -2250,7 +2208,7 @@ $("imgfile").onchange=async()=>{const f=$("imgfile").files[0];$("imgfile").value
     n.textContent=fx(its.length?`🖼 По картинке: найдено ${its.length}`+(same?`, из них та же самая — ${same}`:"")+
       ". Сначала самые похожие.":"🖼 Такой картинки в архиве нет.");
     const x=el("button","btn","✖ Показать все");x.onclick=()=>{smartIds=null;n.hidden=true;apply()};n.append(x)}
-  catch(e){toast("Не вышло: "+e.message)}finally{b.disabled=false;b.textContent=fx("🖼️")}};
+  catch(e){toast("Не вышло: "+e.message)}};
 $("eunlock").onclick=async()=>{try{const j=await api("unlock",{id:cur.id});
   if(j.ok){cur.l=false;renderEdit();toast("🔓 Замок снят")}}catch(e){toast("Не вышло: "+e.message)}};
 $("emove").onclick=()=>cur&&openPicker([cur.id]);
@@ -2296,30 +2254,7 @@ function noteEdit(){
   ok.onclick=()=>{const t=ta.value.trim();if(!t&&!me.cm){close();return}save(t)};
   del.onclick=()=>save("");
   mic.onclick=()=>voiceInto(mic,"🎙️ Голосом",t=>{ta.value=(ta.value.trim()?ta.value.trim()+" ":"")+t;ta.focus()})}
-// ☑️ Чек-лист из поста: продукты и шаги рецепта, пункты подборки — с галочками
-function ckCount(cl){const it=cl&&cl.items||[];return it.length?[it.filter(x=>x[1]).length,it.length]:0}
-function ckRender(i,cl){$("ckbox")?.remove();if(!cl)return;const box=el("div","ckbox");box.id="ckbox";const items=cl.items||[];
-  const r=el("div","ckbtns"),again=el("button","btn","🔁 Заново"),x=el("button","btn","✕ Свернуть");
-  again.onclick=()=>ckLoad(i,true);x.onclick=()=>box.remove();
-  if(!items.length){box.append(el("div","ckempty","☑️ В этом посте нет списка, который стоит отмечать: ни рецепта, ни шагов, ни подборки."));
-    again.textContent=fx("🔁 Всё равно попробовать");r.append(again,x);box.append(r);$("dtext").before(box);return}
-  const head=el("div","ckhead"),cnt=el("span","ckn");head.append(el("b",null,"☑️ "+(cl.t||"Список")),cnt);box.append(head);
-  const upd=()=>{const c=ckCount(cl);cnt.textContent=`${c[0]} из ${c[1]}`;i.ck=c;renderEdit()};upd();
-  let grp=null;items.forEach((it,k)=>{const [t,on,g]=it;if(g&&g!==grp){box.append(el("div","ckg",g));grp=g}
-    const row=el("button","ckrow"+(on?" on":"")),m=el("span","ckm",on?"✓":"");row.append(m,el("span","ckt",t));
-    row.onclick=async()=>{const want=!it[1];it[1]=want;row.classList.toggle("on",want);m.textContent=want?"✓":"";upd();
-      try{await api("check",{id:i.id,idx:k,on:want})}
-      catch(e){it[1]=!want;row.classList.toggle("on",!want);m.textContent=!want?"✓":"";upd();toast("Не вышло: "+e.message)}};
-    box.append(row)});
-  const send=el("button","btn","📤 Текстом в чат");
-  send.onclick=async()=>{try{const j=await api("checklist_send",{id:i.id});toast(j.ok?"📤 Список в чате с ботом — его можно переслать":"Не вышло")}
-    catch(e){toast("Не вышло: "+e.message)}};
-  r.append(send,again,x);box.append(r);$("dtext").before(box)}
-async function ckLoad(i,fresh){const b=$("eck");b.disabled=true;b.textContent=fx("⏳ Составляю…");
-  try{const j=await api("checklist",{id:i.id,fresh:!!fresh});if(cur!==i)return;if(j.error){toast(j.error);return}
-    i.ck=ckCount(j.cl);ckRender(i,j.cl);if(fresh||!j.cl.items.length)$("ckbox")?.scrollIntoView({block:"nearest",behavior:"smooth"})}
-  catch(e){toast("Не вышло: "+e.message)}finally{b.disabled=false;if(cur)renderEdit()}}
-$("eck").onclick=()=>{if(!cur)return;if($("ckbox")){$("ckbox").scrollIntoView({block:"nearest",behavior:"smooth"});return}ckLoad(cur,false)};
+$("emore").onclick=()=>{editMore=!editMore;renderEdit()};
 $("enote").onclick=noteEdit;$("dnote").onclick=()=>{if(CAN_EDIT)noteEdit()};
 $("dlg").addEventListener("close",()=>{noteStop();$("notebox")?.remove()});
 $("eren").onclick=()=>{
@@ -2469,7 +2404,7 @@ async function boot(){
     }
     TG.BackButton.onClick(()=>{if($("pick").open)$("pick").close();else if($("dlg").open)closeDlg();else if($("addd").open)$("addd").close();
       else if(!$("reader").hidden)closeReader();else if(!$("deck").hidden)closeDeck();
-      else if(!$("statp").hidden)$("statx").click();else if(!$("calp").hidden)closeCal();else if(!$("askp").hidden)closeAsk();else if(!$("botp").hidden)botClose()});
+      else if(!$("statp").hidden)$("statx").click();else if(!$("calp").hidden)closeCal();else if(!$("askp").hidden)closeAsk();else if(!$("botp").hidden){if(!$("secs").hidden&&$("secs").dataset.more){secsDraw(SECTIONS);botPage("secs")}else botClose()}});
     const r=await fetch("/app/auth",{method:"POST",body:TG.initData});
     if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
     BASE=(await r.json()).base;
@@ -2489,7 +2424,7 @@ async function boot(){
   $("count").textContent=`${D.items.length} постов`;
   $("selbtn").hidden=SHARE_MODE;$("menubtn").hidden=SHARE_MODE;$("fab").hidden=SHARE_MODE;
   if(SHARE_MODE){   // гостевая страница одной папки: без ИИ-поиска и кнопок Telegram
-    $("smart").remove();$("imgbtn").remove();document.querySelector("h1").textContent=(D.sk==="coll"?"🧩 ":"📁 ")+(D.title||"Папка");
+    $("smart").remove();document.querySelector("h1").textContent=(D.sk==="coll"?"🧩 ":"📁 ")+(D.title||"Папка");
     document.title=D.title||"Папка";
   }
   apply();

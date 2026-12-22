@@ -49,6 +49,27 @@ def distance(a: str, b: str) -> int | None:
         return None
 
 
+def similar_pairs(known: list[tuple[int, str]]) -> list[tuple[int, int, int]]:
+    """Все пары не дальше порога: [(id1, id2, бит отличия)], самые похожие первыми.
+    То же, что distance() по каждой паре, но разбираем каждый отпечаток один раз: пар — сотни тысяч."""
+    parsed = []
+    for iid, h in known:
+        try:
+            ratio, hx = h.split(":", 1)
+            ratio = float(ratio)
+            if ratio > 0:
+                parsed.append((ratio, int(hx, 16), iid))
+        except ValueError:
+            continue
+    out = []
+    for i, (ra, ha, a) in enumerate(parsed):
+        for rb, hb, b in parsed[i + 1:]:
+            d = (ha ^ hb).bit_count()
+            if d <= SIMILAR_MAX_BITS and abs(ra - rb) / max(ra, rb) <= ASPECT_TOLERANCE:
+                out.append((a, b, d))
+    return sorted(out, key=lambda x: x[2])
+
+
 def find_similar(h: str, known: list[tuple[int, str]], exclude: int | None = None, limit: int = 3) -> list[tuple[int, int]]:
     """[(item_id, бит отличия)] — самые похожие, не дальше порога."""
     out = []

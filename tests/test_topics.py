@@ -60,7 +60,7 @@ class TopicsTests(unittest.TestCase):
         tp = {i["id"]: i["tp"] for i in data["items"]}
         self.assertEqual(tp[self.gta], ["GTA 6"])
         self.assertIn('sel.kind==="topic"', webarchive.PAGE_HTML)
-        self.assertIn("🏷 Темы", webarchive.PAGE_HTML)
+        self.assertIn('"topics","🏷️","Темы"', webarchive.PAGE_HTML)
 
 
 if __name__ == "__main__":

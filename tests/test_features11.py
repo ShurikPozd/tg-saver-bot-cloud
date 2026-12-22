@@ -17,8 +17,6 @@ os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "smoke.db"))
 import bot  # noqa: E402
 import bookmarks  # noqa: E402
 import database as db  # noqa: E402
-import keyboards  # noqa: E402
-import webarchive  # noqa: E402
 import whenparse  # noqa: E402
 
 
@@ -81,40 +79,6 @@ class RemindTests(Base):
             return None
         with mock.patch.object(bot._cat, "parse_when_ai", none):
             self.assertIn("error", asyncio.run(bot.web_remind_text(7, a, "вчера")))
-
-
-class ChecklistTests(Base):
-    def test_make_toggle_cache(self):
-        a = _post("Рецепты", "Паста: 200 г спагетти, 2 зубчика чеснока. Отварить, обжарить, смешать.")
-        calls = []
-
-        async def fake(title, text):
-            calls.append(text)
-            return {"title": "Паста", "groups": [{"name": "Продукты", "items": ["Спагетти 200 г", "Чеснок 2 зубчика"]},
-                                                 {"name": "Шаги", "items": ["Отварить", "Смешать"]}]}
-        with mock.patch.object(bot._cat, "make_checklist", fake):
-            cl = asyncio.run(bot.checklist_for(a))
-            asyncio.run(bot.checklist_for(a))
-        self.assertEqual(len(calls), 1)                                   # второй раз — из памяти
-        self.assertEqual([x[0] for x in cl["items"]][:2], ["Спагетти 200 г", "Чеснок 2 зубчика"])
-        bot.checklist_toggle(a, 1, True)
-        self.assertEqual(bot.checklist_get(a)["items"][1][1], True)
-        self.assertIn("✅ Чеснок 2 зубчика", bot.checklist_text(bot.checklist_get(a)))
-        webarchive._EDIT["checklists"] = bot._checklists
-        try:
-            d = webarchive.archive_data({}, "", None)
-            self.assertEqual(next(i for i in d["items"] if i["id"] == a)["ck"], [1, 4])
-        finally:
-            webarchive._EDIT.pop("checklists", None)
-        text, rows = bot._checklist_view(a, bot.checklist_get(a))
-        self.assertIn("Отмечено 1 из 4", text)
-
-    def test_keyboard_has_list_button(self):
-        rows = keyboards.view_keyboard(5, "Рецепты", foreign=True)
-        labels = [getattr(b, "text", "") for r in rows for b in r]
-        self.assertIn("☑️ Список", labels)
-        self.assertIn("📜 История", labels)
-        self.assertIn("🌐 Перевести", labels)
 
 
 BM_FILE = """<!DOCTYPE NETSCAPE-Bookmark-file-1>

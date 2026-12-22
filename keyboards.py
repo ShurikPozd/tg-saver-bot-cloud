@@ -59,8 +59,7 @@ def main_keyboard():
         [Button.text(REPLY_BUTTONS["categories"]), Button.text(REPLY_BUTTONS["assistant"])],
         [Button.text(REPLY_BUTTONS["search"]), Button.text(REPLY_BUTTONS["recent"])],
         [Button.text(REPLY_BUTTONS["settings"]), Button.text(REPLY_BUTTONS["export"])],
-        [Button.text(REPLY_BUTTONS["stats"]), Button.text(REPLY_BUTTONS["help"])],
-        [Button.text(maybe_pending_label())],
+        [Button.text(REPLY_BUTTONS["help"]), Button.text(maybe_pending_label())],
     ]
     try:
         import database as db
@@ -80,18 +79,11 @@ SETTINGS_MAIN = [
     ("dedup_check", "🔁 Дубли и похожие картинки"),
     ("auto_apply", "⚡ Сортировать без вопросов"),
     ("night_recat", "🌙 Ночной добор архива"),
-    ("weekly_digest", "📬 Дайджест за неделю"),
-    ("game_deals", "🎮 Скидки на игры из архива"),
-    ("anime_watch", "📺 Новые серии аниме"),
-    ("github_watch", "⬆️ Новые версии с GitHub"),
-    ("daily_read", "📖 «Что почитать» по вечерам"),
-    ("monthly_digest", "📊 Итоги месяца"),
     ("cleanup_monthly", "🧹 Уборка архива раз в месяц"),
     ("auto_lock", "🔒 Автозамок"),
 ]
 SETTINGS_MORE = [
     ("weekly_cleanup", "🤖 Порядок в папках раз в неделю"),
-    ("on_this_day", "🗓 «В этот день» по воскресеньям"),
     ("article_text", "📄 Сохранять текст статей"),
     ("link_check", "🪦 Проверять, живы ли ссылки"),
     ("cleanup_empty", "🧹 Чистить пустые папки"),
@@ -149,14 +141,11 @@ def root_categories_keyboard(tree: list[dict]):
     try:
         import database as _db
         nf = len(_db.favorites())
-        nt = len(_db.topic_counts())
     except Exception:
-        nf = nt = 0
+        nf = 0
     top = []
     if nf:
         top.append(Button.inline(f"⭐ Избранное ({nf})", data="favlist:0"))
-    if nt:
-        top.append(Button.inline(f"🏷 Темы ({nt})", data="topics:0"))
     try:
         import json as _json
         nc = len(_json.loads(_db.get_setting("collections", "{}") or "{}"))
@@ -197,18 +186,25 @@ def _n(n: int) -> str:
 
 
 def service_keyboard(new: int = 0, reminders: int = 0, shares: int = 0):
-    """Частое — сверху и со счётчиками; всё про наведение порядка — в одном подменю."""
+    """Главное; редкое — за «⋯ Ещё» (more_keyboard)."""
     return [
-        [Button.inline(f"📥 Разобрать новое{_n(new)}", data="unseen"),
-         Button.inline(f"⏰ Напоминания{_n(reminders)}", data="reminders")],
-        [Button.inline("🗂 Порядок в папках →", data="svc_order"), Button.inline("🔁 Дубли", data="dupv")],
-        [Button.inline("🧹 Уборка архива", data="cleanup"), Button.inline("📅 Календарь", data="cal:")],
-        [Button.inline("🧩 Подборки", data="colls"), Button.inline("📌 Кнопка для браузера", data="clipinfo")],
-        [Button.inline("📚 Архив с картинками", data="webarchive"),
-         Button.inline(f"🔗 Мои ссылки{_n(shares)}", data="shares")],
-        [Button.inline("🏷 Теги", data="tags_section"), Button.inline("📡 Правила каналов", data="chrules")],
-        [Button.inline("📊 Лимиты ИИ", data="ai_limits|svc"), Button.inline("🔒 Заблокированные", data="locked_list")],
-        [Button.inline("ℹ️ Про кнопки", data="btn_help"), Button.inline("◀️ К папкам", data="back_to_cats")],
+        [Button.inline("📚 Архив с картинками", data="webarchive"), Button.inline("❓ Спросить архив", data="ask")],
+        [Button.inline("🤖 Помощник", data="svc_assist"), Button.inline(f"⏰ Напоминания{_n(reminders)}", data="reminders")],
+        [Button.inline("🧩 Подборки", data="colls"), Button.inline("🏷 Теги", data="tags_section")],
+        [Button.inline("🔁 Дубли", data="dupv"), Button.inline("🧹 Уборка архива", data="cleanup")],
+        [Button.inline("📌 Кнопка для браузера", data="clipinfo"), Button.inline(f"⋯ Ещё{_n(new)}", data="svc_more")],
+        [Button.inline("◀️ К папкам", data="back_to_cats")],
+    ]
+
+
+def more_keyboard(new: int = 0, shares: int = 0):
+    return [
+        [Button.inline(f"📥 Разобрать новое{_n(new)}", data="unseen"), Button.inline("📅 Календарь", data="cal:")],
+        [Button.inline("🏷 Темы", data="topics:0"), Button.inline("📊 Статистика", data="svc_stats")],
+        [Button.inline("🗂 Порядок в папках", data="svc_order"), Button.inline("📡 Правила каналов", data="chrules")],
+        [Button.inline(f"🔗 Мои ссылки{_n(shares)}", data="shares"), Button.inline("🔒 Заблокированные", data="locked_list")],
+        [Button.inline("🔋 Лимиты ИИ", data="ai_limits|svc"), Button.inline("ℹ️ Про кнопки", data="btn_help")],
+        [Button.inline("◀️ Сервис", data="service")],
     ]
 
 
@@ -259,22 +255,10 @@ def folder_page_keyboard(node: dict, parent_path: str = "", twin: str | None = N
         ]
     )
     rows.append([Button.inline("➕ Подпапка", data=f"addcat|{node['path']}"),
-                 Button.inline("🔗 Поделиться", data=f"share|{node['path']}")])
-    rows.append(
-        [
-            Button.inline("☑️ Выбрать", data=f"cf_selmode|{node['path']}"),
-            Button.inline("🗑 Удалить папку", data=f"folddel|{node['path']}"),
-        ]
-    )
-    try:
-        import database as _db
-        priv = _db.in_private(node["path"])
-    except Exception:
-        priv = False
+                 Button.inline("☑️ Выбрать", data=f"cf_selmode|{node['path']}")])
     rows.append([Button.inline("🏷 Теги папки", data=f"ftag|{node['path']}"),
-                 Button.inline("🔓 Не личная" if priv else "🔐 Сделать личной",
-                               data=f"pvdel|{node['path']}" if priv else f"pvset|{node['path']}")])
-    rows.append([Button.inline("📤 Выгрузить в файл", data=f"xpf|{node['path']}")])
+                 Button.inline("🗑 Удалить папку", data=f"folddel|{node['path']}")])
+    rows.append([Button.inline("⋯ Ещё", data=f"fmore|{node['path']}")])
     if parent_path:
         rows.append([Button.inline("◀️ Назад", data=f"fold|{parent_path}")])
         if "/" in parent_path:
@@ -282,6 +266,22 @@ def folder_page_keyboard(node: dict, parent_path: str = "", twin: str | None = N
     else:
         rows.append([Button.inline("◀️ Назад", data="fold|")])
     return rows
+
+
+def folder_more_keyboard(path: str, private: bool = False):
+    btns = [Button.inline("🔗 Поделиться", data=f"share|{path}"), Button.inline("📤 Выгрузить в файл", data=f"xpf|{path}")]
+    if private:
+        btns.append(Button.inline("🔓 Не личная", data=f"pvdel|{path}"))
+    return _pairs(btns) + [[Button.inline("◀️ Назад", data=f"fold|{path}")]]
+
+
+def category_more_keyboard(category: str, locked: bool = False):
+    btns = [Button.inline("🔗 Поделиться", data=f"sharec|{category}"), Button.inline("📤 Выгрузить в файл", data=f"xpc|{category}"),
+            Button.inline("🎨 Сменить иконку", data=f"caticon:{category}"),
+            Button.inline("🔁 Перераспознать все", data=f"recatcat|{category}")]
+    if not locked:
+        btns.append(Button.inline("🔓 Заблокировать", data=f"catlock|{category}"))
+    return _pairs(btns) + [[Button.inline("◀️ Назад", data=f"cat:{category}")]]
 
 
 def merge_source_keyboard(categories: list[dict]):
@@ -361,34 +361,15 @@ def items_keyboard(items: list[dict], category: str, page: int, total_pages: int
             ]
         )
     else:
-        rows.append(
-            [
-                Button.inline("🔁 Перераспознать все", data=f"recatcat|{category}"),
-                Button.inline("☑️ Выбрать", data=f"selmode|{category}"),
-            ]
-        )
-        rows.append(
-            [
-                Button.inline("✏️ Переименовать", data=f"rencat|{category}"),
-                Button.inline("📂 Переместить", data=f"mvcat|{category}"),
-            ]
-        )
         sub = f"subcat|{category}"
-        rows.append([Button.inline("🏷 Теги", data=f"ctag|{category}")]
-                    + ([Button.inline("➕ Подпапка", data=sub)] if len(sub.encode()) <= 64 else []))
-        rows.append(
-            [
-                (
-                    Button.inline("🔒 Разблокировать", data=f"catlock|{category}")
-                    if category_locked
-                    else Button.inline("🔓 Заблокировать", data=f"catlock|{category}")
-                ),
-            ]
-        )
-        rows.append([Button.inline("🎨 Сменить иконку", data=f"caticon:{category}"),
-                     Button.inline("🔗 Поделиться", data=f"sharec|{category}")])
-        rows.append([Button.inline("📤 В файл", data=f"xpc|{category}"),
+        rows.append([Button.inline("✏️ Переименовать", data=f"rencat|{category}"),
+                     Button.inline("📂 Переместить", data=f"mvcat|{category}")])
+        rows.append(([Button.inline("➕ Подпапка", data=sub)] if len(sub.encode()) <= 64 else [])
+                    + [Button.inline("☑️ Выбрать", data=f"selmode|{category}")])
+        rows.append([Button.inline("🏷 Теги", data=f"ctag|{category}"),
                      Button.inline("🗑 Удалить папку", data=f"catdel:{category}")])
+        rows.append(([Button.inline("🔒 Разблокировать", data=f"catlock|{category}")] if category_locked else [])
+                    + [Button.inline("⋯ Ещё", data=f"cmore|{category}")])
 
     if folder_path:
         rows.append([Button.inline("◀️ Назад", data=f"fold|{folder_path}")])
@@ -451,43 +432,43 @@ def collections_with(item_id: int) -> int:
 def view_keyboard(item_id: int, category: str, locked: bool = False, remind: str | None = None,
                   article: bool = False, fav: bool = False, foreign: bool = False):
     ncol = collections_with(item_id)
-    lock_row = [
-        Button.inline("🔒 Разблокировать", data=f"itemlock:{item_id}") if locked
-        else Button.inline("🔓 Заблокировать", data=f"itemlock:{item_id}"),
-        Button.inline("⭐ В избранном · убрать" if fav else "☆ В избранное", data=f"fav:{item_id}"),
-    ]
     return [
-        lock_row,
-        [Button.inline("📨 Переслать себе", data=f"forward:{item_id}"),
-         Button.inline(f"⏰ {remind} · отменить" if remind else "⏰ Напомнить",
-                       data=f"remdel:{item_id}" if remind else f"remind:{item_id}")],
-        [
-            Button.inline("✏️ Переименовать", data=f"renitem:{item_id}"),
-            Button.inline("🔁 Перераспознать", data=f"recat:{item_id}"),
-        ],
-        [
-            Button.inline("✍️ Уточнить", data=f"clarifyv:{item_id}"),
-            Button.inline("📂 Переместить", data=f"move:{item_id}"),
-        ],
-        [
-            Button.inline("🏷 Теги", data=f"itag:{item_id}"),
-            Button.inline(f"🧩 В подборках: {ncol}" if ncol else "🧩 В подборку", data=f"colpick:{item_id}"),
-        ],
-        [
-            Button.inline("📝 Заметка", data=f"cmt:{item_id}"),
-            Button.inline("☑️ Список", data=f"ck:{item_id}"),
-        ],
+        [Button.inline("⭐ В избранном · убрать" if fav else "☆ В избранное", data=f"fav:{item_id}"),
+         Button.inline("🏷 Теги", data=f"itag:{item_id}")],
+        [Button.inline(f"⏰ {remind} · отменить" if remind else "⏰ Напомнить",
+                       data=f"remdel:{item_id}" if remind else f"remind:{item_id}"),
+         Button.inline(f"🧩 В подборках: {ncol}" if ncol else "🧩 В подборку", data=f"colpick:{item_id}")],
+        [Button.inline("✏️ Переименовать", data=f"renitem:{item_id}"),
+         Button.inline("📂 Переместить", data=f"move:{item_id}")],
+        [Button.inline("✍️ Уточнить", data=f"clarifyv:{item_id}"),
+         Button.inline("🔁 Перераспознать", data=f"recat:{item_id}")],
         *([[Button.inline("📄 Текст статьи", data=f"art:{item_id}"),
-             Button.inline("🧠 Кратко по-русски", data=f"artb:{item_id}")]] if article else []),
-        [Button.inline("🖼 Похожие", data=f"simi:{item_id}"), Button.inline("👁 Что увидел ИИ", data=f"aiview:{item_id}")],
-        *([[Button.inline("🌐 Перевести", data=f"trn:{item_id}"), Button.inline("📜 История", data=f"hist:{item_id}")],
-           [Button.inline("🗑 Удалить", data=f"del:{item_id}")]] if foreign
-          else [[Button.inline("📜 История", data=f"hist:{item_id}"), Button.inline("🗑 Удалить", data=f"del:{item_id}")]]),
-        [
-            Button.inline("◀️ Назад", data=f"back_to_cat:{category}"),
-            Button.inline("🏠 В начало", data="back_to_cats"),
-        ],
+            Button.inline("🧠 Кратко по-русски", data=f"artb:{item_id}")]] if article else []),
+        [Button.inline("📨 Переслать себе", data=f"forward:{item_id}"),
+         Button.inline("🗑 Удалить", data=f"del:{item_id}")],
+        # замок мешает и переносу, и удалению — пока он стоит, снять его можно прямо здесь
+        ([Button.inline("🔒 Разблокировать", data=f"itemlock:{item_id}")] if locked else [])
+        + [Button.inline("⋯ Ещё", data=f"imore:{item_id}")],
+        [Button.inline("◀️ Назад", data=f"back_to_cat:{category}"),
+         Button.inline("🏠 В начало", data="back_to_cats")],
     ]
+
+
+def _pairs(btns: list) -> list:
+    return [btns[i:i + 2] for i in range(0, len(btns), 2)]
+
+
+def item_more_keyboard(item_id: int, locked: bool = False, foreign: bool = False):
+    """Редкие действия с постом — за кнопкой «⋯ Ещё» в карточке."""
+    btns = [Button.inline("📝 Заметка", data=f"cmt:{item_id}"),
+            Button.inline("🖼 Похожие", data=f"simi:{item_id}"),
+            Button.inline("👁 Что увидел ИИ", data=f"aiview:{item_id}"),
+            Button.inline("📜 История", data=f"hist:{item_id}")]
+    if not locked:
+        btns.append(Button.inline("🔓 Заблокировать", data=f"itemlock:{item_id}"))
+    if foreign:
+        btns.append(Button.inline("🌐 Перевести", data=f"trn:{item_id}"))
+    return _pairs(btns) + [[Button.inline("◀️ К посту", data=f"card:{item_id}")]]
 
 
 def move_keyboard(item_id: int, categories: list[dict]):

@@ -3,7 +3,6 @@
 Запуск: python -m unittest discover tests"""
 
 import asyncio
-import json
 import os
 import sys
 import tempfile
@@ -169,6 +168,48 @@ class BackTests(Base):
         self.assertEqual([x[0] for x in self.press("cancel_action")], ["del"])
 
 
+class MoreTests(Base):
+    """Редкое спрятано за «⋯ Ещё», но ничего не потерялось; убранного нигде нет."""
+
+    def datas(self, start):
+        seen, queue = set(), list(start)
+        while queue:
+            d = queue.pop()
+            if d in seen:
+                continue
+            seen.add(d)
+            if d.startswith(("service", "svc_more", "svc_order", "fold|", "fmore|", "cat:", "cmore|", "card:", "imore:")):
+                for _kind, _t, buttons, _kw in self.press(d):
+                    queue += [x for _l, x in _rows(buttons)]
+        return {bot._kb.LONG_DATA.get(x, x) for x in seen}
+
+    def test_hidden_is_reachable_removed_is_gone(self):
+        a = self.post("Игры", "GTA 6 is coming to the new consoles this year, says the developer")
+        db.set_category_path("Игры", "Развлечения/Видеоигры")
+        got = self.datas(["service", "fold|Развлечения/Видеоигры", "cat:Игры", f"card:{a}"])
+        for d in ("unseen", "cal:", "topics:0", "svc_stats", "chrules", "shares", "locked_list", "ai_limits|svc", "btn_help",
+                  "auto_order", "subfolders_preview", "merge", "ask", "svc_assist", "reminders", "colls", "tags_section", "dupv",
+                  "cleanup", "clipinfo", "webarchive", f"cmt:{a}", f"simi:{a}", f"aiview:{a}", f"hist:{a}", f"itemlock:{a}",
+                  f"trn:{a}", "share|Развлечения/Видеоигры", "xpf|Развлечения/Видеоигры", "xpc|Игры", "recatcat|Игры",
+                  "catlock|Игры", "sharec|Игры", "caticon:Игры"):
+            self.assertIn(d, got)
+        self.assertFalse([d for d in got if d.startswith(("ck:", "pvset|", "ghb|", "rdnext"))])
+        self.assertNotIn("game_deals", bot.SETTINGS_DEFAULTS)
+
+    def test_locked_post_can_be_unlocked_from_card(self):
+        a = self.post("Игры", "GTA 6")
+        db.set_item_locked(a, True)
+        self.assertIn(f"itemlock:{a}", [d for _t, d in _rows(self.press(f"card:{a}")[-1][2])])
+
+    def test_old_button_and_big_stats(self):
+        self.assertEqual(self.press("ck:1"), [])                          # старая кнопка: только всплывашка, без падения
+        for i in range(300):
+            self.post(f"Папка с довольно длинным названием {i}", f"пост {i}", 100 + i)
+        text = self.press("svc_stats")[-1][1]
+        self.assertLess(len(text), 4096)
+        self.assertIn("… и ещё 260", text)
+
+
 class NightReportTests(Base):
     def test_names_posts_and_changes(self):
         a, b = self.post("Сериалы", "Вышел Бегущий по лезвию 2099"), self.post("Мемы", "Кот")
@@ -191,15 +232,6 @@ class QuietTests(Base):
         asyncio.run(cl.send_message(1, "x"))
         asyncio.run(cl.send_message(1, "⏰", silent=False))
         self.assertEqual([x[3]["silent"] for x in cl.log], [True, False])
-
-    def test_extra_letters_off_once(self):
-        db.set_setting("game_deals", "1")
-        self.assertTrue(bot.apply_quiet_defaults())
-        self.assertEqual({db.get_setting(k, "1") for k in bot.QUIET_OFF}, {"0"})
-        db.set_setting("game_deals", "1")                                 # включил сам — больше не трогаем
-        self.assertFalse(bot.apply_quiet_defaults())
-        self.assertEqual(db.get_setting("game_deals", "0"), "1")
-        self.assertEqual(db.get_setting("cleanup_monthly", "1"), "1")
 
     def test_service_files_go_to_channel_with_fallback(self):
         with mock.patch.object(bot, "BACKUP_CHANNEL_ID", -100):

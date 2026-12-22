@@ -8,7 +8,6 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "smoke.db"))
@@ -127,36 +126,6 @@ class DupTests(unittest.TestCase):
         asyncio.run(bot.handle_dups(FakeEvent(), f"dupx:{a}-{b}"))
         self.assertIsNone(db.get_item(a))
         self.assertIsNotNone(db.get_item(b))
-
-
-class MonthTests(unittest.TestCase):
-    def setUp(self):
-        self.tok = _fresh()
-
-    def tearDown(self):
-        db.reset_db_path(self.tok)
-
-    def _at(self, iid, when):
-        with db.get_connection() as conn:
-            conn.execute("UPDATE saved_items SET created_at = ? WHERE id = ?", (when, iid))
-            conn.commit()
-
-    def test_month_digest(self):
-        for i in range(3):
-            self._at(_post("Игры", f"игра {i}"), "2026-11-1%d 10:00:00" % i)
-        self._at(_post("Кино", "фильм"), "2026-11-20 10:00:00")
-        self._at(_post("Кино", "старое"), "2026-10-05 10:00:00")
-        self._at(_post("Кино", "декабрь"), "2026-12-01 01:00:00")
-        text, _ = bot.month_digest_text(datetime(2026, 12, 1, 8))
-        self.assertIn("ноябрь 2026", text)
-        self.assertIn("Сохранено: 4 поста ↑ (месяцем раньше: 1)", text)
-        self.assertIn("Игры 3", text)
-        self.assertIn("Всего в архиве: 6 постов", text)
-
-    def test_empty_month(self):
-        text, unseen = bot.month_digest_text(datetime(2026, 12, 1, 8))
-        self.assertIn("новых постов не было", text)
-        self.assertEqual(unseen, 0)
 
 
 if __name__ == "__main__":

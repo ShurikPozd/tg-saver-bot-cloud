@@ -1282,17 +1282,6 @@ def article_set_brief(item_id: int, brief: str) -> None:
         conn.commit()
 
 
-def article_links(word: str = "steampowered") -> list[dict]:
-    """[{id, text, url}] постов, где в тексте или адресе сохранённой статьи есть word
-    (steampowered — игры Steam, shikimori — аниме, github.com — программы)."""
-    pat = f"%{word}%"
-    with get_connection() as conn:
-        rows = conn.execute("SELECT s.id, s.original_text, a.url FROM saved_items s "
-                            "LEFT JOIN item_articles a ON a.item_id = s.id "
-                            "WHERE s.original_text LIKE ? OR a.url LIKE ?", (pat, pat)).fetchall()
-    return [{"id": r[0], "text": r[1] or "", "url": r[2] or ""} for r in rows]
-
-
 def topic_counts(min_posts: int = 2) -> list[tuple[str, int]]:
     """ИИ-темы архива по числу постов: [("GTA 6", 7), ...] (только живые посты)."""
     live = set(get_item_ids())

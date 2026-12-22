@@ -55,7 +55,7 @@ class NoteTests(Base):
         a = _post("Рецепты", "Паста")
         db.set_item_locked(a, True)
         self.assertTrue(bot.web_set_note(a, "заметка")["ok"])
-        labels = [getattr(b, "text", "") for row in keyboards.view_keyboard(a, "Рецепты") for b in row]
+        labels = [getattr(b, "text", "") for row in keyboards.item_more_keyboard(a, True) for b in row]
         self.assertIn("📝 Заметка", labels)
 
 
@@ -143,7 +143,7 @@ class ExportTests(Base):
         self.assertEqual([r["id"] for r in one], [b])
 
     def test_buttons_fit_telegram_limit(self):
-        rows = keyboards.folder_page_keyboard({"path": "Еда", "children": []})
+        rows = keyboards.folder_more_keyboard("Еда")
         datas = [getattr(getattr(b, "type", b), "data", b"") for row in rows for b in row]
         self.assertIn("xpf|Еда".encode(), datas)
         self.assertTrue(all(len(d) <= 64 for d in datas))

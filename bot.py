@@ -62,8 +62,6 @@ import ytvideo
 import categorizer as _cat
 import database as db
 import keyboards as _kb
-import gamedeals
-import watchers
 import linkmeta
 import pending
 import postctx
@@ -110,6 +108,10 @@ from keyboards import (
     category_icon_keyboard,
     cf_choice_keyboard,
     DEFAULT_TAG_CIRCLES,
+    more_keyboard,
+    item_more_keyboard,
+    folder_more_keyboard,
+    category_more_keyboard,
 )
 
 LOG_DIR = Path(__file__).parent / "logs"
@@ -401,23 +403,16 @@ SETTINGS_DEFAULTS = {
     "audio_vision": "1",
     "dedup_check": "1",
     "auto_apply": "1",
-    "weekly_digest": "1",
     "backup_tg_daily": "1",
     "weekly_file": "1",
     "media_copy": "1",
-    "monthly_digest": "1",
     "cleanup_monthly": "1",
-    "game_deals": "1",
-    "anime_watch": "1",
-    "github_watch": "1",
-    "daily_read": "1",
     "backup_every_posts": "5",
     "auto_heal_broken": "0",
     "link_enrich": "1",
     "auto_recover_posts": "1",
     "night_recat": "1",
     "weekly_cleanup": "1",
-    "on_this_day": "1",
     "article_text": "1",
     "link_check": "1",
 }
@@ -1702,11 +1697,10 @@ async def cmd_help(event):
         "🤖 Как пользоваться:\n\n"
         "• Пересылай мне посты, сообщения, альбомы — сохранятся в папку по содержанию\n"
         "• 📂 Папки — всё сохранённое по темам: папки и подпапки\n"
-        "• В карточке поста: 📂 переместить · ✏️ название · 🏷 теги · 💬 комментарий · 🔒 замок\n"
+        "• В карточке поста: 📂 переместить · ✏️ название · 🏷 теги · ⏰ напомнить · 🧩 в подборку, остальное — «⋯ Ещё»\n"
         "• 🔍 Поиск — по тексту и дате\n"
         "• 🗑 Корзина — недавно удалённое, можно вернуть\n"
         "• 🕘 Последние — свежие сохранения\n"
-        "• 📊 Статистика — сколько всего сохранено\n"
         "• ⚙️ Настройки — автозамок, распознавание фото и голоса, быстрые действия\n"
         "• 🔁 Дубли — найти и убрать повторяющиеся вложения\n"
         "• 💾 Экспорт — выгрузить архив в файл\n\n"
@@ -1718,6 +1712,7 @@ async def cmd_help(event):
         "• /archive <дни> — перенести посты старше N дней в «Архив»\n"
         "• /dups — найти и убрать повторяющиеся вложения\n"
         "• /stats — статистика\n"
+        "• /ask <вопрос> — ❓ ответ по твоим постам\n"
         "• /ai [просьба] — 🤖 помощник: наведёт порядок, перенесёт, переименует, объединит, найдёт по смыслу\n"
         "• /web или кнопка «📚 Архив» у поля ввода — архив с картинками прямо в Telegram\n"
         "• В любом чате набери @имя_бота и слово — найденное из архива отправится в один тап\n"
@@ -2297,7 +2292,10 @@ async def cmd_info(event):
     await event.respond("\n".join(lines), buttons=main_keyboard())
 
 
-async def cmd_stats(event):
+STATS_FOLDERS = 40
+
+
+async def cmd_stats(event, back: str = ""):
     sender_id = getattr(event, "sender_id", None)
     is_admin = sender_id is not None and int(sender_id) == int(_cached_owner() or 0)
     if is_admin:
@@ -2328,9 +2326,14 @@ async def cmd_stats(event):
     cat_rows = []
     for c in db.get_categories():
         cat_rows.append((c["category"], db.get_total_items(c["category"])))
-    for name, cnt in sorted(cat_rows, key=lambda x: -x[1]):
-        if cnt:
-            lines.append(f"  {theme_icon(name, '📦')} {name}: {cnt}")
+    full = [x for x in sorted(cat_rows, key=lambda x: -x[1]) if x[1]]
+    for name, cnt in full[:STATS_FOLDERS]:   # все папки не влезают в одно сообщение Telegram (4096 знаков)
+        lines.append(f"  {theme_icon(name, '📦')} {name}: {cnt}")
+    if len(full) > STATS_FOLDERS:
+        lines.append(f"  … и ещё {len(full) - STATS_FOLDERS}")
+    if back:
+        await _nav_send(event, "\n".join(lines), buttons=[[Button.inline("◀️ Назад", data=back)]])
+        return
     await event.respond("\n".join(lines), buttons=main_keyboard())
 
 
@@ -2409,15 +2412,8 @@ _SETTINGS_NOTES = {
     "dedup_check": "предупреждает, если такой файл или похожая картинка уже есть в архиве",
     "link_check": "каждую ночь бот проверяет часть сохранённых ссылок (весь архив — примерно за неделю); если страница удалена, пост помечается «🪦 ссылка умерла» и пишет тебе — а сохранённый текст статьи остаётся",
     "article_text": "для постов со ссылкой бот один раз забирает текст статьи: поиск находит её по содержимому, а текст остаётся, даже если сайт её удалит (ИИ не тратится)",
-    "on_this_day": "по воскресеньям в 11:00 МСК бот присылает 2–3 поста, сохранённых месяц, три месяца, полгода или год назад",
     "weekly_cleanup": "по субботам в 12:00 МСК помощник смотрит архив и присылает план уборки (дубли, лишние папки); без «Применить» ничего не меняет",
     "night_recat": "с 01:00 до 08:00 МСК дораспознаёт посты, где ИИ раньше гадал вслепую, на остатке бесплатного лимита",
-    "weekly_digest": "сводка новых постов по папкам раз в неделю",
-    "game_deals": "раз в день в 13:00 МСК бот проверяет цены игр из ссылок на Steam в архиве и пишет, когда на игру скидка или она стала бесплатной (только о новых скидках; ИИ не тратится; команда /deals — проверить сейчас)",
-    "anime_watch": "раз в день в 19:00 МСК бот проверяет аниме из ссылок на Shikimori и пишет, когда вышла новая серия, начался показ или тайтл вышел целиком (ИИ не тратится; /anime — список)",
-    "github_watch": "раз в день в 14:00 МСК бот проверяет программы из ссылок на GitHub и пишет о новых версиях; «🧠 Что нового» — пересказ по-русски (/releases — список)",
-    "daily_read": "каждый вечер в 20:00 МСК — одна сохранённая статья или видео, которые ещё не попадались (/read — прямо сейчас)",
-    "monthly_digest": "1-го числа в 11:00 МСК: сколько сохранил за месяц, любимые папки и темы, сколько ещё не смотрел (ИИ не тратится)",
     "cleanup_monthly": "15-го числа в 12:00 МСК бот присылает посты, которые, возможно, уже не нужны: мёртвые ссылки, копии, давно не открытые. Разбираешь по одному, без тебя ничего не удаляется (ИИ не тратится; /cleanup — прямо сейчас)",
     "auto_lock": "после ручных правок пост защищается, чтобы авто-порядок и перераспознавание его не трогали",
     "cleanup_empty": "авто-порядок удаляет папки без единого поста",
@@ -2990,9 +2986,6 @@ async def on_new_message(event):
                 await cmd_archive(event, int(args[0]))
         elif cmd == "/dups":
             await cmd_dups(event)
-        elif cmd == "/deals":
-            await event.respond("🎮 Проверяю цены в Steam… (до минуты)")
-            await check_game_deals(db.current_user_id() or event.sender_id, show_all=True, chat_id=event.chat_id)
         elif cmd in ("/fav", "/favorites"):
             await show_favorites(event)
         elif cmd == "/topics":
@@ -3003,14 +2996,6 @@ async def on_new_message(event):
             await show_calendar(event)
         elif cmd in ("/ask", "/q"):
             await do_ask(event, text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else "")
-        elif cmd == "/anime":
-            await event.respond("📺 Смотрю на Shikimori…")
-            await check_watch(db.current_user_id() or event.sender_id, "anime", show_all=True, chat_id=event.chat_id)
-        elif cmd in ("/releases", "/updates"):
-            await event.respond("⬆️ Смотрю на GitHub…")
-            await check_watch(db.current_user_id() or event.sender_id, "github", show_all=True, chat_id=event.chat_id)
-        elif cmd == "/read":
-            await send_daily_read(db.current_user_id() or event.sender_id, chat_id=event.chat_id)
         elif cmd == "/limits":
             await cmd_limits(event)
         elif cmd == "/yt":
@@ -3025,6 +3010,8 @@ async def on_new_message(event):
         elif cmd == "/checkbackup":
             await event.respond("🧪 Проверяю бэкап: скачиваю копию из GitHub и восстанавливаю её отдельно от архива…")
             await run_backup_selfcheck(db.current_user_id() or event.sender_id, notify_ok=True, chat_id=event.chat_id)
+        else:
+            await event.respond("Такой команды нет. Все команды — /help.", buttons=main_keyboard())
         return
 
     if text in (REPLY_BUTTONS["categories"], "📂 Категории"):  # старая надпись на ещё не обновлённой клавиатуре
@@ -4733,25 +4720,17 @@ async def on_callback(event):
             "• ☑️ Выбрать — режим выбора нескольких постов (массовое перемещение/теги/удаление)\n"
             "• 🗑 Корзина — удалённые посты, можно вернуть\n\n"
             "🛠 Сервис:\n"
-            "• 📥 Разобрать новое — новые посты по одному: верно / другая папка / позже / в корзину\n"
+            "• 📚 Архив с картинками — всё сохранённое плиткой, с поиском и папками\n"
+            "• ❓ Спросить архив (/ask) — «какой рецепт пасты я сохранял?», ИИ ответит по твоим постам\n"
+            "• 🤖 Помощник (/ai) — перенести, объединить, навести порядок обычными словами\n"
             "• ⏰ Напоминания — что и когда бот пришлёт снова\n"
-            "• 🗂 Порядок в папках — помощник, авто-порядок, подпапки, объединить, перераспознать\n"
-            "• 🔁 Дубли — одно и то же, сохранённое дважды: по одному, лишнее — в корзину\n"
-            "• ⭐ Избранное — кнопка в карточке поста; список — вверху «📂 Папки», /fav\n"
-            "• 🎮 /deals — скидки на игры из ссылок на Steam (и сам пишет раз в день)\n"
-            "• 🏷 Темы — все посты про одну игру/аниме/бренд из разных папок (вверху «📂 Папки», /topics)\n"
-            "• 📺 /anime и ⬆️ /releases — новые серии аниме (Shikimori) и версии программ (GitHub) из ссылок\n"
-            "• 📖 /read — что почитать: одна сохранённая статья или видео\n"
-            "• 🔎 Поиск по картинке — пришли фото с подписью «найди»: покажу её и похожие из архива\n"
-            "• 🧹 /cleanup — уборка: мёртвые ссылки, копии и давно забытые посты, разбор по одному\n"
-            "• 📅 /calendar — календарь: сколько сохранял по дням, посты за любой день\n"
-            "• 📌 Кнопка «В архив» для браузера — один клик на любом сайте, и ссылка в архиве («🛠 Сервис»)\n"
-            "• 🧩 Подборки — свои списки поверх папок («Подарки маме»): кнопка «🧩 В подборку» у поста, ссылка для друга\n"
-            "• ❓ /ask — вопрос по архиву: «какой рецепт пасты я сохранял?» — ИИ ответит по твоим постам\n"
-            "• 📥 Закладки браузера — выгрузи их в браузере в HTML-файл и пришли файл боту\n"
-            "• 📚 Архив с картинками и 🔗 Мои ссылки — архив в браузере и ссылки на папки для друзей\n"
-            "• 🏷 Теги, 📡 Правила каналов («канал X всегда в папку Y»), 🔒 Заблокированные\n"
-            "• 📊 Лимиты ИИ — сколько осталось бесплатного ИИ на сегодня\n\n"
+            "• 🧩 Подборки — свои списки поверх папок («Подарки маме»), можно отправить другу ссылкой\n"
+            "• 🏷 Теги и ⭐ Избранное (/fav) — отметки в карточке поста\n"
+            "• 🔁 Дубли и 🧹 Уборка (/cleanup) — лишнее, разбор по одному\n"
+            "• 📌 Кнопка для браузера — один клик на любом сайте, и ссылка в архиве\n"
+            "• ⋯ Ещё — редкое: разбор нового, календарь, темы, статистика, порядок в папках, правила каналов, "
+            "ссылки для друзей, замки, лимиты ИИ\n\n"
+            "Ещё бот умеет: найти похожее, если прислать фото с подписью «найди»; принять файл закладок браузера (.html).\n\n"
             "Под сообщением с сохранением быстро: переместить, переименовать, теги."
         )
         try:
@@ -5263,6 +5242,37 @@ async def on_callback(event):
             await show_colls(event)
             return
 
+    if data_s == "svc_more":
+        await _nav_send(event, MORE_TEXT, buttons=more_keyboard(len(unseen_ids()), len(_shares())))
+        return
+
+    if data_s == "svc_stats":
+        await cmd_stats(event, back="svc_more")
+        return
+
+    if data_s.startswith("imore:"):
+        item = db.get_item(int(data_s.split(":", 1)[1]))
+        if not item:
+            await event.answer("Пост не найден", alert=True)
+            return
+        await _nav_send(event, f"⋯ Ещё · #{item['id']} {_fmt_short(strip_markdown(item.get('summary') or ''), 80)}",
+                        buttons=item_more_keyboard(item["id"], bool(item["locked"]),
+                                                   postctx.is_foreign(item.get("original_text") or "")))
+        return
+
+    if data_s.startswith(("fmore|", "cmore|")):
+        kind, path = data_s.split("|", 1)
+        if kind == "fmore":
+            rows = folder_more_keyboard(path, db.in_private(path))
+        else:
+            row = db.get_category_row(path)
+            if not row:
+                await event.answer("Папка не найдена", alert=True)
+                return
+            rows = category_more_keyboard(path, bool(row["locked"]))
+        await _nav_send(event, f"⋯ Ещё · папка «{path.rpartition('/')[2]}»", buttons=rows)
+        return
+
     if data_s == "nodata_show":
         await show_nodata(event)
         return
@@ -5530,35 +5540,8 @@ async def on_callback(event):
         await show_topic(event, name, int(page or 0))
         return
 
-    if data_s.startswith("ghb|"):
-        repo = data_s.split("|", 1)[1]
-        st = _watch_state("github").get(repo) or {}
-        if not st.get("body"):
-            await event.answer("У этой версии нет описания", alert=True)
-            return
-        await event.answer("🧠 Читаю…")
-        text = st.get("brief") or await _cat.article_brief(f"{repo} {st.get('tag', '')}: что нового", st["body"])
-        if not text:
-            await client.send_message(event.chat_id, "🧠 Бесплатный ИИ сейчас занят — попробуй чуть позже.")
-            return
-        state = _watch_state("github")
-        if repo in state:
-            state[repo]["brief"] = text
-            _watch_save("github", state)
-        msg = f"🧠 {repo} {st.get('tag', '')} — что нового:\n\n{text}"
-        try:
-            await client.send_message(event.chat_id, msg, link_preview=False)
-        except Exception:
-            await client.send_message(event.chat_id, strip_markdown(msg), parse_mode=None, link_preview=False)
-        return
-
-    if data_s in ("rdnext", "rdoff"):
-        if data_s == "rdoff":
-            db.set_setting("daily_read", "0")
-            await event.answer("Больше не присылаю. Включить: ⚙️ Настройки → Дополнительно", alert=True)
-            return
-        await event.answer()
-        await send_daily_read(db.current_user_id() or event.chat_id, chat_id=event.chat_id, edit_event=event)
+    if data_s in ("rdnext", "rdoff") or data_s.startswith(("ghb|", "ck:", "ckt:", "ckr:", "ckx:")):
+        await event.answer("Эту функцию убрали из бота", alert=True)   # кнопки в старых сообщениях
         return
 
     if data_s.startswith("favlist:"):
@@ -5588,10 +5571,6 @@ async def on_callback(event):
 
     if data_s.startswith(("bmi:", "bmn:")):
         await handle_bookmarks_cb(event, data_s)
-        return
-
-    if data_s.startswith(("ck:", "ckt:", "ckr:", "ckx:")):
-        await handle_checklist_cb(event, data_s)
         return
 
     if data_s.startswith("trn:"):
@@ -6996,21 +6975,6 @@ def _install_quiet(cl) -> None:
     cl._quiet_on = True
 
 
-# Письма, которые бот больше не шлёт сам (выбор пользователя 22.12.2026) — включить можно в настройках
-QUIET_OFF = ("weekly_digest", "monthly_digest", "on_this_day", "daily_read", "game_deals", "anime_watch", "github_watch")
-
-
-def apply_quiet_defaults() -> bool:
-    """Один раз на архив: выключить лишние письма. Дальше решает только «⚙️ Настройки»."""
-    if db.get_setting("quiet_v1", "") == "1":
-        return False
-    for k in QUIET_OFF:
-        db.set_setting(k, "0")
-    db.set_setting("quiet_v1", "1")
-    logger.info("Тихий режим: выключены письма %s", ", ".join(QUIET_OFF))
-    return True
-
-
 def _install_web_capture() -> None:
     """Перехват отправки в чат на время вызова из приложения (только для вызывающей задачи)."""
     if client is None or getattr(client, "_web_cap_on", False):
@@ -7098,18 +7062,6 @@ async def _web_cmd(ev: "_WebEvent", name: str) -> None:
         await show_colls(ev, edit=False)
     elif name == "fav":
         await show_favorites(ev)
-    elif name == "month":
-        text, unseen = month_digest_text()
-        await ev.respond(text, buttons=[[Button.inline(f"📥 Разобрать новое ({unseen})", data="unseen")]]
-                         if unseen else None)
-    elif name == "deals":
-        await check_game_deals(uid, show_all=True, chat_id=uid)
-    elif name == "anime":
-        await check_watch(uid, "anime", show_all=True, chat_id=uid)
-    elif name == "releases":
-        await check_watch(uid, "github", show_all=True, chat_id=uid)
-    elif name == "read":
-        await send_daily_read(uid, chat_id=uid)
     else:
         ev.cap.toast("Неизвестный раздел")
 
@@ -7427,41 +7379,6 @@ async def handle_triage(event, data_s: str) -> None:
 
 
 # ── 🗓 «В этот день» ──
-MEMORY_OFFSETS = [(365, "Год назад"), (182, "Полгода назад"), (91, "Три месяца назад"), (30, "Месяц назад")]
-_VISUAL_FIRST = ("photo", "video", "animation")
-
-
-def pick_memories(now: datetime | None = None, limit: int = 3) -> tuple[str, list[int]]:
-    """(заголовок, id постов) — самый давний срок, за который что-то нашлось (±3 дня).
-    Картинки и видео вперёд, «Другое/Заметки» — в конец; выбор постоянен внутри недели."""
-    import random
-
-    now = now or datetime.utcnow()
-    rows = db.items_for_smart_search()
-    week = f"{now.isocalendar()[0]}-{now.isocalendar()[1]}"
-    for days, title in MEMORY_OFFSETS:
-        lo = (now - timedelta(days=days + 3)).strftime("%Y-%m-%d")
-        hi = (now - timedelta(days=days - 3)).strftime("%Y-%m-%d")
-        found = [r for r in rows if lo <= (r["created_at"] or "")[:10] <= hi]
-        if not found:
-            continue
-        rnd = random.Random(week + title)
-        rnd.shuffle(found)
-        found.sort(key=lambda r: (r["category"] in _STUB_CATS, r["content_type"] not in _VISUAL_FIRST))
-        return title, [r["id"] for r in found[:limit]]
-    return "", []
-
-
-async def send_memories(uid: int) -> bool:
-    title, ids = pick_memories()
-    if not ids:
-        return False
-    await client.send_message(uid, f"🗓 {title} в твой архив попало:", buttons=main_keyboard(), silent=True)
-    for iid in ids:
-        await send_item_to_chat(uid, iid)
-    return True
-
-
 def _has_article(item_id: int) -> bool:
     try:
         a = db.article_get(item_id)
@@ -7686,145 +7603,6 @@ async def handle_bookmarks_cb(event, data_s: str) -> None:
         buttons=[[Button.inline(f"📁 {BM_ROOT}", data=f"fold|{BM_ROOT}")]])
 
 
-# ---------------------------- ☑️ Чек-лист из поста ----------------------------
-# setting checklists: {"id": {"t": название, "items": [[текст, отмечен, группа], …]}} — до 300 постов, в бэкапе.
-
-def _checklists() -> dict:
-    try:
-        v = json.loads(db.get_setting("checklists", "{}") or "{}")
-        return v if isinstance(v, dict) else {}
-    except Exception:
-        return {}
-
-
-def _checklists_set(d: dict) -> None:
-    while len(d) > 300:
-        d.pop(next(iter(d)))
-    db.set_setting("checklists", json.dumps(d, ensure_ascii=False))
-
-
-def checklist_get(item_id: int) -> dict | None:
-    return _checklists().get(str(item_id))
-
-
-async def checklist_for(item_id: int, fresh: bool = False) -> dict | None:
-    """Готовый список или составить у ИИ. None — ИИ не ответил; items пустой — в посте нет списка."""
-    if not fresh:
-        cl = checklist_get(item_id)
-        if cl is not None:
-            return cl
-    it = db.get_item(item_id)
-    if not it:
-        return None
-    body = postctx.strip_footer_md(strip_aux(it.get("original_text") or "")) or ""
-    art = db.article_get(item_id) if hasattr(db, "article_get") else None
-    if art and art.get("status") == "ok" and art.get("text"):
-        body = f"{body}\n\nТекст статьи по ссылке:\n{art['text']}"
-    res = await _cat.make_checklist(it.get("summary") or "", body)
-    if res is None:
-        return None
-    cl = {"t": res["title"] or (it.get("summary") or "")[:60],
-          "items": [[x, False, g["name"]] for g in res["groups"] for x in g["items"]][:40]}
-    d = _checklists()
-    d.pop(str(item_id), None)
-    d[str(item_id)] = cl
-    _checklists_set(d)
-    return cl
-
-
-def checklist_toggle(item_id: int, idx: int, on: bool | None = None) -> dict | None:
-    d = _checklists()
-    cl = d.get(str(item_id))
-    if not cl or not (0 <= idx < len(cl.get("items") or [])):
-        return cl
-    cl["items"][idx][1] = (not cl["items"][idx][1]) if on is None else bool(on)
-    _checklists_set(d)
-    return cl
-
-
-def checklist_text(cl: dict) -> str:
-    lines, grp = [f"☑️ {cl.get('t') or 'Список'}"], None
-    for text, done_, g in cl.get("items") or []:
-        if g and g != grp:
-            lines.append(f"\n{g}:")
-            grp = g
-        lines.append(f"{'✅' if done_ else '◻️'} {text}")
-    return "\n".join(lines)
-
-
-def _checklist_view(item_id: int, cl: dict) -> tuple[str, list]:
-    items = cl.get("items") or []
-    if not items:
-        return ("☑️ В этом посте нет списка, который стоит отмечать галочками (рецепта, шагов или подборки).",
-                [[Button.inline("🔁 Всё равно попробовать ещё раз", data=f"ckr:{item_id}")],
-                 [Button.inline("◀️ К посту", data=f"card:{item_id}")]])
-    done_n = sum(1 for x in items if x[1])
-    rows, grp = [], None
-    for k, (text, on, g) in enumerate(items):
-        if g and g != grp:
-            rows.append([Button.inline(f"— {g} —", data="noop")])
-            grp = g
-        rows.append([Button.inline(f"{'✅' if on else '⬜'} {_fmt_short(text, 60)}", data=f"ckt:{item_id}:{k}")])
-    rows.append([Button.inline("📤 Текстом — переслать", data=f"ckx:{item_id}"),
-                 Button.inline("🔁 Заново", data=f"ckr:{item_id}")])
-    rows.append([Button.inline("◀️ К посту", data=f"card:{item_id}")])
-    return f"☑️ {cl.get('t') or 'Список'}\nОтмечено {done_n} из {len(items)} · нажимай на пункты", rows
-
-
-async def handle_checklist_cb(event, data_s: str) -> None:
-    head, _, rest = data_s.partition(":")
-    parts = rest.split(":")
-    try:
-        item_id = int(parts[0])
-    except ValueError:
-        return
-    if not db.get_item(item_id):
-        await event.answer("Пост не найден", alert=True)
-        return
-    if head == "ckt":
-        try:
-            cl = checklist_toggle(item_id, int(parts[1]))
-        except (IndexError, ValueError):
-            return
-        if cl:
-            text, rows = _checklist_view(item_id, cl)
-            try:
-                await event.edit(text, buttons=rows)
-            except Exception:
-                pass
-        return
-    if head == "ckx":
-        cl = checklist_get(item_id)
-        if cl and cl.get("items"):
-            await event.respond(checklist_text(cl), parse_mode=None)
-        return
-    cl = checklist_get(item_id) if head == "ck" else None
-    if cl is None:
-        try:
-            await event.answer("☑️ Составляю список…")
-        except Exception:
-            pass
-        note = await event.respond("☑️ Составляю список из поста… (бесплатный ИИ, до минуты)")
-        cl = await checklist_for(item_id, fresh=(head == "ckr"))
-        if cl is None:
-            await _MsgProxy(event.chat_id, note.id).edit("☑️ Бесплатный ИИ сейчас занят — попробуй чуть позже.",
-                                                         buttons=[[Button.inline("◀️ К посту", data=f"card:{item_id}")]])
-            return
-        text, rows = _checklist_view(item_id, cl)
-        await _MsgProxy(event.chat_id, note.id).edit(text, buttons=rows)
-        return
-    text, rows = _checklist_view(item_id, cl)
-    await event.respond(text, buttons=rows)
-
-
-def web_checklist_send(uid: int, item_id: int) -> bool:
-    cl = checklist_get(item_id)
-    if not cl or not cl.get("items"):
-        return False
-    asyncio.get_event_loop().create_task(client.send_message(uid, checklist_text(cl), parse_mode=None))
-    return True
-
-
 def _translations() -> dict:
     try:
         v = json.loads(db.get_setting("translations", "{}") or "{}")
@@ -7920,144 +7698,6 @@ async def show_topic(event, name: str, page: int = 0):
         await event.respond(text, buttons=rows, parse_mode=None)
 
 
-def _watch_state(kind: str) -> dict:
-    try:
-        v = json.loads(db.get_setting(f"{kind}_state", "{}") or "{}")
-        return v if isinstance(v, dict) else {}
-    except Exception:
-        return {}
-
-
-def _watch_save(kind: str, state: dict) -> None:
-    db.set_setting(f"{kind}_state", json.dumps(state, ensure_ascii=False))
-
-
-async def check_watch(uid: int, kind: str, show_all: bool = False, chat_id: int | None = None) -> int:
-    """kind: anime (Shikimori) | github (релизы). Пишет только о новом; show_all — всё отслеживаемое.
-    Первый проход лишь запоминает состояние. Возвращает, сколько отслеживается."""
-    chat = chat_id or uid
-    if kind == "anime":
-        targets = watchers.anime_ids(db.article_links("shikimori"))
-        got = await (watchers.in_parallel(watchers.fetch_anime, list(targets)) if show_all
-                     else watchers.fetch_anime(list(targets)))
-    else:
-        targets = watchers.github_repos(db.article_links("github.com"))
-        got = await (watchers.in_parallel(watchers.fetch_releases, list(targets)) if show_all
-                     else watchers.fetch_releases(list(targets)))
-    title = "📺 Аниме из архива" if kind == "anime" else "⬆️ Программы из архива (GitHub)"
-    if not targets:
-        if show_all:
-            what = "Shikimori" if kind == "anime" else "GitHub"
-            await client.send_message(chat, f"{title}: в архиве нет ссылок на {what} — следить не за чем.")
-        return 0
-    state = _watch_state(kind)
-    lines, rows = [], []
-    for key, cur in got.items():
-        skey = str(key)
-        prev = state.get(skey) or {}
-        line = watchers.anime_news(prev, cur) if kind == "anime" else watchers.release_news(prev, cur, skey)
-        if kind == "github" and prev.get("tag") == cur.get("tag") and prev.get("brief"):
-            cur = dict(cur, brief=prev["brief"])
-        state[skey] = cur
-        if show_all and not line:
-            if kind == "anime":
-                st = watchers.STATUS_RU.get(cur.get("status"), cur.get("status") or "?")
-                ep = (f", {cur.get('episodes_aired')}/{cur.get('episodes') or '?'} сер."
-                      if cur.get("status") == "ongoing" else "")
-                line = f"• {cur.get('russian') or cur.get('name')}: {st}{ep}"
-            else:
-                line = f"• {skey}: {cur.get('tag')}" + (f" от {cur['at']}" if cur.get("at") else "")
-        if line:
-            lines.append(line)
-            if len(rows) < 8:
-                if kind == "anime":
-                    rows.append([Button.url(f"📺 {(cur.get('russian') or cur.get('name') or '')[:26]}",
-                                            f"https://shikimori.one/animes/{key}"),
-                                 Button.inline(f"👀 пост #{targets[key]}", data=f"view:{targets[key]}")])
-                else:
-                    row = [Button.url(f"📦 {skey.split('/')[-1][:24]}", cur.get("url") or f"https://github.com/{skey}")]
-                    if cur.get("body"):
-                        row.append(Button.inline("🧠 Что нового", data=f"ghb|{skey}"))
-                    rows.append(row)
-    keep = {str(k) for k in targets}
-    state = {k: v for k, v in state.items() if k in keep}
-    for v in state.values():
-        if isinstance(v, dict) and v.get("body"):
-            v["body"] = v["body"][:2000]
-    _watch_save(kind, state)
-    logger.info("Слежка %s (user=%s): отслеживаю %s, ответили %s, новостей %s", kind, uid, len(targets), len(got),
-                len(lines))
-    if lines:
-        head = title + (":" if show_all else " — новое:")
-        if show_all and len(got) < len(targets):
-            head += f"\n(данные есть по {len(got)} из {len(targets)})"
-        await client.send_message(chat, head + "\n\n" + "\n".join(lines[:25]), buttons=rows or None,
-                                  parse_mode=None, link_preview=False)
-    elif show_all:
-        await client.send_message(chat, f"{title}: отслеживаю {len(targets)}, сайт сейчас не ответил — попробую позже.",
-                                  parse_mode=None)
-    return len(targets)
-
-
-_YT_RE = re.compile(r"(youtube\.com/watch|youtu\.be/|youtube\.com/shorts)", re.I)
-
-
-def pick_daily_read() -> int | None:
-    """Пост «почитать сегодня»: сохранённая статья или видео-ссылка, которые ещё не предлагались;
-    избранное и свежее — чаще. Когда всё предложено — круг начинается заново."""
-    import random
-
-    try:
-        shown = set(json.loads(db.get_setting("read_shown", "[]") or "[]"))
-    except Exception:
-        shown = set()
-    arts = set(db.articles_brief())
-    vids = {r["id"] for r in db.article_links("youtu") if _YT_RE.search(r["text"])}
-    pool = [i for i in (arts | vids) if db.get_item(i)]
-    fresh = [i for i in pool if i not in shown]
-    if not fresh and pool:
-        db.set_setting("read_shown", "[]")
-        fresh = pool
-    if not fresh:
-        return None
-    favs = set(db.favorites())
-    weights = [3 if i in favs else 1 for i in fresh]
-    pick = random.choices(fresh, weights=weights, k=1)[0]
-    db.set_setting("read_shown", json.dumps(sorted(shown | {pick})[-3000:]))
-    return pick
-
-
-async def send_daily_read(uid: int, chat_id: int | None = None, edit_event=None) -> bool:
-    iid = pick_daily_read()
-    chat = chat_id or uid
-    if iid is None:
-        text = "📖 Пока нечего предложить: нет сохранённых статей и видео по ссылкам."
-        await (edit_event.edit(text) if edit_event else client.send_message(chat, text))
-        return False
-    it = db.get_item(iid)
-    art = db.article_get(iid)
-    summary = strip_markdown(it.get("summary") or "")
-    lines = ["📖 Что почитать сегодня" if art and art["status"] == "ok" else "🎬 Что посмотреть сегодня", "",
-             f"{theme_icon(it['category'], '📦')} {summary}"]
-    if art and art["status"] == "ok":
-        mins = max(1, round(len(art["text"].split()) / 180))
-        lines.append(f"\n📄 {art['title'] or 'Статья'} · ~{mins} мин чтения")
-    rows = [[Button.inline("👀 Открыть пост", data=f"view:{iid}")]]
-    if art and art["status"] == "ok":
-        rows[0].append(Button.inline("🧠 Кратко", data=f"artb:{iid}"))
-    rows.append([Button.inline("🔄 Другое", data="rdnext"), Button.inline("⏰ Через неделю", data=f"remset:{iid}:w")])
-    rows.append([Button.inline("🔕 Не присылать", data="rdoff")])
-    text = "\n".join(lines)
-    if edit_event:
-        try:
-            await edit_event.edit(text, buttons=rows, parse_mode=None)
-            return True
-        except Exception:
-            pass
-    await client.send_message(chat, text, buttons=rows, parse_mode=None, silent=True)
-    return True
-
-
 FAV_PAGE = 10
 
 
@@ -8086,49 +7726,6 @@ async def show_favorites(event, page: int = 0):
         await event.edit(text, buttons=rows, parse_mode=None)
     except Exception:
         await event.respond(text, buttons=rows, parse_mode=None)
-
-
-async def check_game_deals(uid: int, show_all: bool = False, chat_id: int | None = None) -> int:
-    """Цены игр из ссылок на Steam. Пишет только о новых/выросших скидках (show_all — все текущие).
-    Возвращает, сколько игр отслеживается."""
-    apps = gamedeals.app_ids(db.article_links())
-    if not apps:
-        if show_all:
-            await client.send_message(chat_id or uid, "🎮 В архиве нет ссылок на игры в Steam — следить не за чем.")
-        return 0
-    try:
-        state = json.loads(db.get_setting("steam_prices", "{}") or "{}")
-    except Exception:
-        state = {}
-    prices = await (watchers.in_parallel(gamedeals.fetch_prices, list(apps)) if show_all
-                    else gamedeals.fetch_prices(list(apps)))
-    lines, rows = [], []
-    for appid, g in prices.items():
-        prev = state.get(str(appid)) or {}
-        kind = gamedeals.news(prev, g)
-        if show_all and not kind and g["discount"] > 0:
-            kind = "sale"
-        if kind:
-            lines.append(gamedeals.deal_line(g, kind))
-            if len(rows) < 8:
-                rows.append([Button.url(f"🛒 {g['name'][:28]}", f"https://store.steampowered.com/app/{appid}/"),
-                             Button.inline(f"👀 пост #{apps[appid]}", data=f"view:{apps[appid]}")])
-        state[str(appid)] = {"discount": g["discount"], "free": g["free"], "priced": g["priced"]}
-    keep = {str(a) for a in apps}
-    state = {k: v for k, v in state.items() if k in keep}      # игры, которых уже нет в архиве, забываем
-    db.set_setting("steam_prices", json.dumps(state))
-    logger.info("Скидки Steam (user=%s): игр %s, ответили %s, сообщаю %s", uid, len(apps), len(prices), len(lines))
-    if lines:
-        head = "🎮 Скидки на игры из твоего архива:" if not show_all else "🎮 Сейчас со скидкой:"
-        await client.send_message(chat_id or uid, head + "\n\n" + "\n".join(lines[:20]), buttons=rows or None,
-                                  parse_mode=None, link_preview=False)
-    elif show_all:
-        text = (f"🎮 Проверил игры из архива: {len(prices)} из {len(apps)} — скидок сейчас нет." if prices else
-                "🎮 Steam сейчас не ответил — попробуй чуть позже.")
-        if db.get_setting("game_deals", "1") == "1":
-            text += " Как появятся — напишу."
-        await client.send_message(chat_id or uid, text, parse_mode=None)
-    return len(apps)
 
 
 def _link_health() -> dict:
@@ -9286,10 +8883,11 @@ async def handle_assistant_callback(event, data_s: str):
 
 SERVICE_TEXT = (
     "🛠 **Сервис**\n\n"
-    "Разобрать новое, напоминания, архив с картинками и ссылки на папки. "
-    "Всё для наведения порядка в папках — в «🗂 Порядок в папках». "
-    "«🧹 Уборка архива» — выбросить ненужное, «📅 Календарь» — что сохранял по дням."
+    "Главное — здесь: архив с картинками, вопрос по архиву, помощник, подборки и уборка. "
+    "Редкое — в «⋯ Ещё»."
 )
+
+MORE_TEXT = "⋯ Ещё\n\nТо, что нужно изредка. Всё работает как раньше, просто не мешает на главном экране."
 
 ORDER_TEXT = (
     "🗂 Порядок в папках\n\n"
@@ -9678,14 +9276,7 @@ def _similar_note(item_id: int, phash: str | None) -> tuple[str, list]:
 
 def _similar_pairs() -> list[tuple[int, int, int]]:
     """Пары похожих картинок в архиве: [(id1, id2, бит отличия)], самые похожие первыми."""
-    hs = db.image_hashes()
-    out = []
-    for i in range(len(hs)):
-        for j in range(i + 1, len(hs)):
-            d = imghash.distance(hs[i][1], hs[j][1])
-            if d is not None and d <= imghash.SIMILAR_MAX_BITS:
-                out.append((hs[i][0], hs[j][0], d))
-    return sorted(out, key=lambda x: x[2])
+    return imghash.similar_pairs(db.image_hashes())
 
 
 def _icon_targets() -> list[dict]:
@@ -10552,8 +10143,7 @@ async def health_http() -> None:
                            "pv_unlock": web_private_unlock, "translate": translate_item,
                            "note": web_set_note, "remind_text": web_remind_text, "ask": web_ask, "coll": web_coll,
                            "collections": colls_public,
-                           "checklist": checklist_for, "check": checklist_toggle, "checklist_send": web_checklist_send,
-                           "checklists": _checklists, "bm_import": bookmarks_import, "cleanup": web_cleanup, "cleanup_keep": cleanup_keep_add},
+                           "bm_import": bookmarks_import, "cleanup": web_cleanup, "cleanup_keep": cleanup_keep_add},
                      bridge=web_bridge, voice=web_voice, image_search=web_image_search,
                      bookmarks=bookmarks_prepare, clip={"check": clip_check, "save": clip_save})
     runner = web.AppRunner(app)
@@ -11674,70 +11264,10 @@ async def backup_loop():
                 db.set_current_user(prev)
 
 
-_MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь",
-           "октябрь", "ноябрь", "декабрь"]
-_KIND_RU = {"photo": "🖼 фото", "video": "🎬 видео", "text": "📝 текст", "link": "🔗 ссылки",
-            "animation": "🎞 гифки", "document": "📄 файлы", "audio": "🎵 аудио", "voice": "🎙 голосовые",
-            "video_note": "⭕ кружки", "album": "🗂 альбомы"}
-
-
 def _posts_word(n: int) -> str:
     if n % 10 == 1 and n % 100 != 11:
         return "пост"
     return "поста" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "постов"
-
-
-def month_digest_text(now: datetime | None = None) -> tuple[str, int]:
-    """Итоги прошлого месяца (текст, сколько из них ещё не смотрел). Без ИИ."""
-    now = now or datetime.utcnow()
-    end = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    start = (end - timedelta(days=1)).replace(day=1)
-    prev_start = (start - timedelta(days=1)).replace(day=1)
-    st = db.month_stats(start, end)
-    n = len(st["ids"])
-    name = _MONTHS[start.month - 1]
-    if not n:
-        return f"📊 Итоги месяца ({name}): новых постов не было. Всего в архиве: {st['total']}.", 0
-    before = len(db.month_stats(prev_start, start)["ids"])
-    trend = ""
-    if before:
-        arrow = "↑" if n > before else "↓" if n < before else "="
-        trend = f" {arrow} (месяцем раньше: {before})"
-    lines = [f"📊 Итоги месяца — {name} {start.year}", "",
-             f"Сохранено: {n} {_posts_word(n)}{trend}"]
-    top = st["cats"][:3]
-    if top:
-        lines.append("Чаще всего: " + " · ".join(f"{theme_icon(c, '📦')} {c} {k}" for c, k in top))
-    kinds = [f"{_KIND_RU.get(t, t)} {k}" for t, k in st["kinds"][:4]]
-    if kinds:
-        lines.append("Что сохранял: " + " · ".join(kinds))
-    tp = db.item_topics()
-    counts: dict[str, int] = {}
-    for i in st["ids"]:
-        for t in tp.get(i, []):
-            counts[t] = counts.get(t, 0) + 1
-    best = [t for t, c in sorted(counts.items(), key=lambda x: -x[1]) if c >= 2][:5]
-    if best:
-        lines.append("Главные темы: " + " · ".join(best))
-    try:
-        unseen = len(unseen_ids() & set(st["ids"]))
-    except Exception:
-        unseen = 0
-    if unseen:
-        lines.append(f"Ещё не смотрел: {unseen} из них")
-    lines += ["", f"Всего в архиве: {st['total']} {_posts_word(st['total'])}."]
-    return "\n".join(lines), unseen
-
-
-async def send_month_digest(user_id: int) -> bool:
-    text, unseen = month_digest_text()
-    rows = []
-    if unseen:
-        rows.append([Button.inline(f"📥 Разобрать новое ({unseen})", data="unseen")])
-    rows.append([Button.inline("◀️ Сервис", data="service")])
-    await client.send_message(user_id, text, buttons=rows, parse_mode=None, silent=True)
-    logger.info("Итоги месяца отправлены (user=%s)", user_id)
-    return True
 
 
 async def send_weekly_file(user_id: int) -> bool:
@@ -11784,21 +11314,6 @@ def _named_file(raw: bytes, fname: str):
     f = io.BytesIO(raw)
     f.name = fname
     return f
-
-
-async def _send_weekly_digest(user_id: int) -> None:
-    since = datetime.utcnow() - timedelta(days=7)
-    rows = db.stats_since(since)
-    total = sum(r["count"] for r in rows)
-    if total == 0:
-        await client.send_message(user_id, "📬 Дайджест за неделю: новых постов нет.", buttons=main_keyboard())
-        return
-    lines = [f"📬 Дайджест за неделю (всего {total} постов):", ""]
-    for r in rows[:20]:
-        lines.append(f"{theme_icon(r['category'], '📦')} {r['category']}: {r['count']}")
-    if len(rows) > 20:
-        lines.append(f"… и ещё {len(rows) - 20} папок.")
-    await client.send_message(user_id, "\n".join(lines), buttons=main_keyboard())
 
 
 _backup_in_flight = False
@@ -12383,7 +11898,7 @@ async def llm_retry_loop():
 
 
 async def scheduler_loop():
-    """Дайджест (воскресенье 07:00 UTC) и ежедневная копия экспорта (04:00 UTC) — для каждого юзера."""
+    """Порядок в папках (сб), уборка (15-го), проверка и копии архива — для каждого юзера."""
     while True:
         await asyncio.sleep(3600 - time.time() % 3600 + 30)   # до начала следующего часа
         now = datetime.utcnow()
@@ -12391,8 +11906,6 @@ async def scheduler_loop():
             try:
                 prev = db.current_user_id()
                 db.set_current_user(uid)
-                if uid not in _backup_blocked:
-                    apply_quiet_defaults()
                 _refresh_icon_overrides()
                 if now.weekday() == 6 and now.hour == 5:
                     week = f"{now.isocalendar()[0]:04d}-{now.isocalendar()[1]:02d}"
@@ -12405,42 +11918,6 @@ async def scheduler_loop():
                     if db.get_setting("last_cleanup_week", "") != week_key:
                         db.set_setting("last_cleanup_week", week_key)
                         await assistant_weekly(uid)
-                        db.set_current_user(uid)
-                if db.get_setting("on_this_day", "1") == "1" and now.weekday() == 6 and now.hour == 8:
-                    week_key = f"{now.isocalendar()[0]:04d}-{now.isocalendar()[1]:02d}"
-                    if db.get_setting("last_memories_week", "") != week_key:
-                        db.set_setting("last_memories_week", week_key)
-                        await send_memories(uid)
-                        db.set_current_user(uid)
-                if db.get_setting("weekly_digest", "1") == "1" and now.weekday() == 6 and now.hour == 7:
-                    week_key = f"{now.isocalendar()[0]:04d}-{now.isocalendar()[1]:02d}"
-                    if db.get_setting("last_digest_week", "") != week_key:
-                        db.set_setting("last_digest_week", week_key)
-                        await _send_weekly_digest(uid)
-                for wkind, whour in (("github", 11), ("anime", 16)):
-                    if db.get_setting(f"{wkind}_watch", "1") == "1" and now.hour == whour:
-                        day = now.strftime("%Y-%m-%d")
-                        if db.get_setting(f"last_{wkind}_day", "") != day:
-                            db.set_setting(f"last_{wkind}_day", day)
-                            await check_watch(uid, wkind)
-                            db.set_current_user(uid)
-                if db.get_setting("daily_read", "1") == "1" and now.hour == 17:
-                    day = now.strftime("%Y-%m-%d")
-                    if db.get_setting("last_read_day", "") != day:
-                        db.set_setting("last_read_day", day)
-                        await send_daily_read(uid)
-                        db.set_current_user(uid)
-                if db.get_setting("game_deals", "1") == "1" and now.hour == 10:
-                    day = now.strftime("%Y-%m-%d")
-                    if db.get_setting("last_deals_day", "") != day:
-                        db.set_setting("last_deals_day", day)
-                        await check_game_deals(uid)
-                        db.set_current_user(uid)
-                if db.get_setting("monthly_digest", "1") == "1" and now.day == 1 and now.hour == 8:
-                    month_key = now.strftime("%Y-%m")
-                    if db.get_setting("last_month_digest", "") != month_key:
-                        db.set_setting("last_month_digest", month_key)
-                        await send_month_digest(uid)
                         db.set_current_user(uid)
                 if db.get_setting("cleanup_monthly", "1") == "1" and now.day == 15 and now.hour == 9:
                     month_key = now.strftime("%Y-%m")
@@ -12646,8 +12123,6 @@ def main():
                             )
                     except Exception:
                         pass
-                    if owner not in _backup_blocked and db.count_all_items():
-                        apply_quiet_defaults()
                     if db.get_setting("auto_heal_broken", "0") == "1":
                         moved = await _heal_broken_origins(owner)
                         if moved:

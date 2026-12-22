@@ -15,7 +15,6 @@ os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "smoke.db"))
 
 import bot  # noqa: E402
 import database as db  # noqa: E402
-import gamedeals  # noqa: E402
 import webarchive  # noqa: E402
 
 
@@ -78,7 +77,7 @@ class FavoriteTests(Base):
         data = getattr(btn, "data", None) or getattr(getattr(btn, "type", None), "data", b"")
         self.assertEqual(data, f"view:{a}".encode())
         kb = bot.view_keyboard(a, "Игры", fav=True)
-        self.assertIn("⭐ В избранном", kb[0][1].text)
+        self.assertIn("⭐ В избранном", kb[0][0].text)
 
     def test_archive_marks_and_guest_never_sees(self):
         a = _post("Игры", "любимое")
@@ -106,47 +105,6 @@ class BriefTests(Base):
         self.assertIsNone(asyncio.run(bot.article_brief_for(999)))
         kb = bot.view_keyboard(a, "IT", article=True)
         self.assertTrue(any(b.text.startswith("🧠") for r in kb for b in r))
-
-
-class DealsTests(Base):
-    def test_parse_and_news(self):
-        payload = {"367520": {"success": True, "data": {"name": "Hollow Knight", "is_free": False,
-                   "price_overview": {"discount_percent": 50, "final_formatted": "275 руб.",
-                                      "initial_formatted": "550 руб."}}}}
-        g = gamedeals.parse_app(payload, 367520)
-        self.assertEqual((g["name"], g["discount"]), ("Hollow Knight", 50))
-        self.assertEqual(gamedeals.news({}, g), "sale")
-        self.assertIsNone(gamedeals.news({"discount": 50}, g))             # о той же скидке — не повторяем
-        self.assertEqual(gamedeals.news({"discount": 30}, g), "sale")      # выросла — сообщаем
-        free = dict(g, free=True, discount=0)
-        self.assertEqual(gamedeals.news({"priced": True, "free": False}, free), "free")
-        self.assertIsNone(gamedeals.parse_app({"1": {"success": False}}, 1))
-        self.assertIn("−50%: 275 руб. (было 550 руб.)", gamedeals.deal_line(g, "sale"))
-
-    def test_app_ids_from_posts_and_articles(self):
-        rows = [{"id": 1, "text": "https://store.steampowered.com/app/367520/Hollow_Knight/", "url": ""},
-                {"id": 5, "text": "смотри", "url": "https://store.steampowered.com/app/570/"},
-                {"id": 7, "text": "и снова https://store.steampowered.com/app/367520/", "url": ""}]
-        self.assertEqual(gamedeals.app_ids(rows), {367520: 7, 570: 5})
-
-    def test_daily_check_reports_only_new_sales(self):
-        a = _post("Игры", "https://store.steampowered.com/app/367520/")
-        sent = []
-
-        async def fake_send(chat, text, **kw):
-            sent.append(text)
-
-        async def prices(ids, **kw):
-            return {367520: {"name": "Hollow Knight", "free": False, "discount": 50, "final": "275 руб.",
-                             "initial": "550 руб.", "priced": True}}
-        fake_client = mock.Mock()
-        fake_client.send_message = fake_send
-        with mock.patch.object(gamedeals, "fetch_prices", prices), mock.patch.object(bot, "client", fake_client):
-            self.assertEqual(asyncio.run(bot.check_game_deals(1)), 1)
-            asyncio.run(bot.check_game_deals(1))
-        self.assertEqual(len(sent), 1)                                # завтра та же скидка — молчим
-        self.assertIn("Hollow Knight", sent[0])
-        self.assertTrue(a)
 
 
 if __name__ == "__main__":
