@@ -78,6 +78,7 @@ SETTINGS_MAIN = [
     ("link_enrich", "🔗 Распознавать ссылки"),
     ("quick_actions", "⚡️ Быстрые действия"),
     ("dedup_check", "🔁 Дубли и похожие картинки"),
+    ("auto_apply", "⚡ Сортировать без вопросов"),
     ("night_recat", "🌙 Ночной добор архива"),
     ("weekly_digest", "📬 Дайджест за неделю"),
     ("game_deals", "🎮 Скидки на игры из архива"),
@@ -156,6 +157,13 @@ def root_categories_keyboard(tree: list[dict]):
         top.append(Button.inline(f"⭐ Избранное ({nf})", data="favlist:0"))
     if nt:
         top.append(Button.inline(f"🏷 Темы ({nt})", data="topics:0"))
+    try:
+        import json as _json
+        nc = len(_json.loads(_db.get_setting("collections", "{}") or "{}"))
+    except Exception:
+        nc = 0
+    if nc:
+        top.append(Button.inline(f"🧩 Подборки ({nc})", data="colls"))
     if top:
         rows.append(top)
     for node in tree:
@@ -195,6 +203,7 @@ def service_keyboard(new: int = 0, reminders: int = 0, shares: int = 0):
          Button.inline(f"⏰ Напоминания{_n(reminders)}", data="reminders")],
         [Button.inline("🗂 Порядок в папках →", data="svc_order"), Button.inline("🔁 Дубли", data="dupv")],
         [Button.inline("🧹 Уборка архива", data="cleanup"), Button.inline("📅 Календарь", data="cal:")],
+        [Button.inline("🧩 Подборки", data="colls"), Button.inline("📌 Кнопка для браузера", data="clipinfo")],
         [Button.inline("📚 Архив с картинками", data="webarchive"),
          Button.inline(f"🔗 Мои ссылки{_n(shares)}", data="shares")],
         [Button.inline("🏷 Теги", data="tags_section"), Button.inline("📡 Правила каналов", data="chrules")],
@@ -428,8 +437,20 @@ def cf_choice_keyboard(nodes: list[dict], selected: set, root: str):
     return rows
 
 
+def collections_with(item_id: int) -> int:
+    """В скольких 🧩 подборках лежит пост (setting collections)."""
+    try:
+        import json as _json
+        import database as _db
+        d = _json.loads(_db.get_setting("collections", "{}") or "{}")
+        return sum(1 for c in d.values() if isinstance(c, dict) and item_id in (c.get("ids") or []))
+    except Exception:
+        return 0
+
+
 def view_keyboard(item_id: int, category: str, locked: bool = False, remind: str | None = None,
                   article: bool = False, fav: bool = False, foreign: bool = False):
+    ncol = collections_with(item_id)
     lock_row = [
         Button.inline("🔒 Разблокировать", data=f"itemlock:{item_id}") if locked
         else Button.inline("🔓 Заблокировать", data=f"itemlock:{item_id}"),
@@ -450,7 +471,7 @@ def view_keyboard(item_id: int, category: str, locked: bool = False, remind: str
         ],
         [
             Button.inline("🏷 Теги", data=f"itag:{item_id}"),
-            Button.inline("👁 Что увидел ИИ", data=f"aiview:{item_id}"),
+            Button.inline(f"🧩 В подборках: {ncol}" if ncol else "🧩 В подборку", data=f"colpick:{item_id}"),
         ],
         [
             Button.inline("📝 Заметка", data=f"cmt:{item_id}"),
@@ -458,9 +479,10 @@ def view_keyboard(item_id: int, category: str, locked: bool = False, remind: str
         ],
         *([[Button.inline("📄 Текст статьи", data=f"art:{item_id}"),
              Button.inline("🧠 Кратко по-русски", data=f"artb:{item_id}")]] if article else []),
-        [Button.inline("🖼 Похожие", data=f"simi:{item_id}"), Button.inline("📜 История", data=f"hist:{item_id}")],
-        *([[Button.inline("🌐 Перевести", data=f"trn:{item_id}"), Button.inline("🗑 Удалить", data=f"del:{item_id}")]] if foreign
-          else [[Button.inline("🗑 Удалить", data=f"del:{item_id}")]]),
+        [Button.inline("🖼 Похожие", data=f"simi:{item_id}"), Button.inline("👁 Что увидел ИИ", data=f"aiview:{item_id}")],
+        *([[Button.inline("🌐 Перевести", data=f"trn:{item_id}"), Button.inline("📜 История", data=f"hist:{item_id}")],
+           [Button.inline("🗑 Удалить", data=f"del:{item_id}")]] if foreign
+          else [[Button.inline("📜 История", data=f"hist:{item_id}"), Button.inline("🗑 Удалить", data=f"del:{item_id}")]]),
         [
             Button.inline("◀️ Назад", data=f"back_to_cat:{category}"),
             Button.inline("🏠 В начало", data="back_to_cats"),
@@ -475,7 +497,7 @@ def move_keyboard(item_id: int, categories: list[dict]):
         rows.append(
             [Button.inline(f"{emoji} {cat['category']} ({cat['count']})", data=f"mvset:{item_id}:{cat['category']}")]
         )
-    rows.append([Button.inline("◀️ Назад", data=f"view:{item_id}")])
+    rows.append([Button.inline("◀️ Назад", data=f"card:{item_id}")])
     return rows
 
 
@@ -502,7 +524,7 @@ def mvfolder_pick_keyboard(paths: list[str], src: str):
 def confirm_delete_keyboard(item_id: int):
     return [
         [Button.inline("🗑 В корзину", data=f"delgo:{item_id}")],
-        [Button.inline("◀️ Назад", data=f"view:{item_id}")],
+        [Button.inline("◀️ Назад", data=f"card:{item_id}")],
     ]
 
 

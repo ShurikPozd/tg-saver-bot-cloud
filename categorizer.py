@@ -1473,6 +1473,39 @@ async def name_variants(query: str) -> list[str] | None:
     return out[:6]
 
 
+ANSWER_PROMPT = """Ты отвечаешь на вопрос человека по его личному архиву сохранённых постов. Тебе дают вопрос
+и несколько постов из архива: id, d — дата сохранения, f — папка, s — описание, t — текст поста,
+a — статья по ссылке, n — заметка самого человека.
+- Отвечай по-русски, коротко и по делу: 1–6 предложений или короткий список «• …».
+- Опирайся ТОЛЬКО на эти посты, ничего не выдумывай. Если ответа в них нет — честно скажи, что в архиве
+  этого не нашлось, и назови, что есть близкого по теме.
+- После каждого факта ставь ссылку на пост: [#id].
+- Названия, имена, цифры, цены и ссылки пиши как в посте.
+Ответ ТОЛЬКО JSON: {"answer": "текст ответа", "ids": [id постов, на которые опирался, от главного]}"""
+
+
+async def answer_from_posts(question: str, posts: list[dict]) -> dict | None:
+    """Ответ на вопрос по найденным постам: {"answer", "ids"}. None — ИИ не ответил."""
+    USAGE_SOURCE.set("service")
+    messages = [{"role": "system", "content": ANSWER_PROMPT},
+                {"role": "user", "content": f"Вопрос: {(question or '')[:300]}\n\nПосты: "
+                                            f"{json.dumps(posts, ensure_ascii=False)}"}]
+    raw = await _groq_chat(messages, model=SMART_MODEL, fallback_model=SERVICE_MODEL, json_mode=True,
+                           max_tokens=1500, timeout=60, retries=1)
+    parsed = _extract_json(raw or "")
+    if not isinstance(parsed, dict) or not str(parsed.get("answer") or "").strip():
+        return None
+    ids = []
+    for x in parsed.get("ids") or []:
+        try:
+            x = int(str(x).lstrip("#"))
+        except ValueError:
+            continue
+        if x not in ids:
+            ids.append(x)
+    return {"answer": str(parsed["answer"]).strip()[:3000], "ids": ids}
+
+
 CHECKLIST_PROMPT = """Сделай из поста чек-лист, которым удобно пользоваться с телефона.
 - Рецепт → группа «Продукты» (каждый продукт отдельным пунктом, с количеством) и группа «Шаги» (коротко).
 - Инструкция, гайд, советы → группа «Шаги».

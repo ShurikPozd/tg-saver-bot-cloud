@@ -86,8 +86,21 @@ async def _get_json(s, url: str, headers: dict) -> tuple[int, dict | list | None
         return 0, None
 
 
-async def fetch_anime(ids: list[int], pause: float = 1.0) -> dict[int, dict]:
-    out: dict[int, dict] = {}
+async def in_parallel(fetch, ids: list, workers: int = 4, budget: float = 25.0) -> dict:
+    """То же, но быстро — когда человек ждёт на экране: несколько запросов сразу и предел по времени.
+    Кто не успел ответить — просто не попадёт в результат. Порядок — как в ids."""
+    out: dict = {}
+    tasks = [asyncio.create_task(fetch(ids[i::workers], out=out)) for i in range(min(workers, len(ids)))]
+    if tasks:
+        _done, late = await asyncio.wait(tasks, timeout=budget)
+        for t in late:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return {k: out[k] for k in ids if k in out}
+
+
+async def fetch_anime(ids: list[int], pause: float = 1.0, out: dict | None = None) -> dict[int, dict]:
+    out = {} if out is None else out
     hdr = {"User-Agent": "tg-saver-bot"}
     async with aiohttp.ClientSession(connector=_connector(), timeout=aiohttp.ClientTimeout(total=20)) as s:
         for i, aid in enumerate(ids):
@@ -102,9 +115,9 @@ async def fetch_anime(ids: list[int], pause: float = 1.0) -> dict[int, dict]:
     return out
 
 
-async def fetch_releases(repos: list[str], pause: float = 0.5) -> dict[str, dict]:
+async def fetch_releases(repos: list[str], pause: float = 0.5, out: dict | None = None) -> dict[str, dict]:
     """{repo: {tag, name, url, body, at}}; нет релизов — по последнему тегу (без описания)."""
-    out: dict[str, dict] = {}
+    out = {} if out is None else out
     hdr = {"User-Agent": "tg-saver-bot", "Accept": "application/vnd.github+json"}
     if GITHUB_TOKEN:
         hdr["Authorization"] = f"Bearer {GITHUB_TOKEN}"

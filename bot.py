@@ -247,7 +247,6 @@ _icon_overrides: dict = {}
 
 # (chat_id, message_id) сообщений, отправленных show_item_view как ОТДЕЛЬНОЕ новое сообщение.
 # Навигация (Назад/В начало) из них должна слать НОВОЕ сообщение, а не редактировать это.
-_detached_views: set = set()
 
 # У кого уже пробовали восстановить архив из канала-хранилища в этой сессии (один раз).
 _restore_tried: set = set()
@@ -401,6 +400,7 @@ SETTINGS_DEFAULTS = {
     "subfolders_in_auto": "1",
     "audio_vision": "1",
     "dedup_check": "1",
+    "auto_apply": "1",
     "weekly_digest": "1",
     "backup_tg_daily": "1",
     "weekly_file": "1",
@@ -1763,26 +1763,12 @@ def _find_folder(root_list: list[dict], path: str) -> dict | None:
 
 
 async def _nav_send(event, text, buttons=None):
-    """Показать страницу: если событие пришло из 'откреплённого' item-view сообщения —
-    шлём НОВОЕ сообщение (чтобы не переписывать reply к исходному посту), иначе — edit."""
-    try:
-        key = (getattr(event, "chat_id", None), getattr(event, "message_id", None))
-        if key in _detached_views:
-            _detached_views.discard(key)
-            try:
-                await event.delete()
-            except Exception:
-                pass
-            try:
-                await event.respond(text, buttons=buttons)
-                return
-            except Exception:
-                pass
-    except Exception:
-        pass
+    """Показать страницу в этом же сообщении; новым — только если править нельзя."""
     try:
         await event.edit(text, buttons=buttons)
-    except Exception:
+    except Exception as e:
+        if "NotModified" in type(e).__name__:
+            return
         try:
             await event.respond(text, buttons=buttons)
         except Exception:
@@ -2060,7 +2046,7 @@ async def show_tag_editor(event, kind: str, target):
         selected = {t["id"] for t in db.get_item_tags(int(target))}
         ctrl = f"ittog:{target}:"
         newd = f"itnew:{target}"
-        back = f"view:{target}"
+        back = f"card:{target}"
         head = f"🏷 Теги поста #{target}"
     elif kind == "fold":
         selected = {t["id"] for t in db.get_folder_tags(target)}
@@ -2150,7 +2136,7 @@ def _tag_editor_back(chat_id: int) -> str:
     if not flow or not flow.get("kind"):
         return "tags_section"
     if flow["kind"] == "item":
-        return f"view:{flow['target']}"
+        return f"card:{flow['target']}"
     if flow["kind"] == "fold":
         return f"fold|{flow['target']}"
     if flow["kind"] == "sel":
@@ -2273,7 +2259,7 @@ async def run_backup_selfcheck(uid: int, notify_ok: bool = False, chat_id: int |
     else:
         return
     try:
-        await client.send_message(chat_id or uid, msg, buttons=main_keyboard())
+        await client.send_message(chat_id or uid, msg, buttons=main_keyboard(), silent=ok is not False)
     except Exception:
         pass
 
@@ -2415,6 +2401,7 @@ def _plural_posts(n: int) -> str:
 
 
 _SETTINGS_NOTES = {
+    "auto_apply": "авто-порядок и еженедельный «Порядок в папках» раскладывают сами и присылают отчёт с кнопкой «↩️ Отменить»; выключено — сначала покажут план и подождут «Применить»",
     "photo_vision": "ИИ смотрит на картинку или кадр видео, если подписи мало, и раскладывает по тому, что на ней",
     "audio_vision": "голосовые, кружки и речь в видео расшифровываются и учитываются при раскладке",
     "link_enrich": "уточняет название и описание по ссылке (YouTube и др.)",
@@ -2443,7 +2430,7 @@ _SETTINGS_NOTES = {
     "lock_create": "автозамок для папок, созданных вручную",
     "backup_tg_daily": "раз в день тихая копия архива в GitHub и резервный канал (если были изменения)",
     "media_copy": "каждое фото и видео архива бот тихо копирует в закрытый канал-хранилище: если чат с ботом случайно очистить, файлы не пропадут, а архив будет брать превью оттуда",
-    "weekly_file": "по воскресеньям в 10:00 МСК бот присылает файл с полной копией архива; если всё пропадёт — перешли его боту, и он всё вернёт",
+    "weekly_file": "по воскресеньям в 10:00 МСК файл с полной копией архива ложится в закрытый канал-хранилище; если всё пропадёт — перешли его боту, и он всё вернёт",
     "backup_every_posts": "дополнительная копия после каждых N новых постов (основная и так идёт при любых изменениях раз в 10 минут)",
     "auto_recover_posts": "если при старте архив пуст, восстановить его из копии",
     "auto_heal_broken": "при старте переносит в корзину посты, у которых пропало исходное сообщение",
@@ -2488,10 +2475,11 @@ async def _do_search(event, query: str):
     items = db.search_items(query.strip())
     smart_query[event.chat_id] = query.strip()
     smart_btn = [Button.inline("🤖 Поискать по смыслу (синонимы, описание своими словами)", data="ssearch")]
+    ask_btn = [Button.inline("❓ Ответить на это как на вопрос", data="askq")]
     if not items:
         await event.respond("Ничего не найдено по словам. Ищу по тексту, описаниям, тегам и тому, что ИИ увидел "
                             "на картинках. Можно поискать по смыслу — ИИ поймёт «мем где кот в коробке» "
-                            "или «что я сохранял про PS5 в октябре».", buttons=[smart_btn])
+                            "или «что я сохранял про PS5 в октябре».", buttons=[smart_btn, ask_btn])
         return
     lines = ["🔍 Результаты (текст, описание, теги):", ""]
     rows = []
@@ -2508,6 +2496,7 @@ async def _do_search(event, query: str):
     if extra > 0:
         lines.append(f"… и ещё {extra}.")
     rows.append(smart_btn)
+    rows.append(ask_btn)
     try:
         await event.respond("\n".join(lines), buttons=rows or [[Button.inline("◀️ Назад", data="back_to_cats")]])
     except Exception:
@@ -2598,11 +2587,98 @@ async def _do_smart_search(event, query: str):
     head = (f"🤖 По смыслу нашёл {len(items)}:" if items else "🤖 По смыслу ничего не нашёл.")
     if note:
         head += f"\n({note})"
-    rows = _found_rows(items) + [[Button.inline("◀️ Назад", data="back_to_cats")]]
+    rows = _found_rows(items) + [[Button.inline("❓ Ответить на это как на вопрос", data="askq")],
+                                 [Button.inline("◀️ Назад", data="back_to_cats")]]
     try:
         await _MsgProxy(event.chat_id, progress.id).edit(head, buttons=rows, parse_mode=None)
     except Exception:
         await event.respond(head, buttons=rows, parse_mode=None)
+
+
+ASK_POSTS = 8
+
+
+def _ask_post(it: dict) -> dict:
+    """Пост для ИИ-ответа: ≈250 токенов, чтобы 8 штук влезли в минутный лимит вместе с поиском."""
+    art = db.article_get(it["id"]) or {}
+    art_txt = f"{art.get('title', '')}. {art.get('text', '')}" if art.get("status") == "ok" else ""
+    body = analyzer.llm_text_from_stored(it.get("original_text") or "")
+    return {"id": it["id"], "d": (it.get("created_at") or "")[:10], "f": it.get("category") or "",
+            "s": _fmt_short(it.get("summary") or "", 200), "t": _fmt_short(body, 550) if body else "",
+            "a": _fmt_short(art_txt, 500) if art_txt.strip(". ") else "", "n": _fmt_short(it.get("comment") or "", 200)}
+
+
+async def ask_archive(question: str) -> dict:
+    """❓ Ответ по архиву: поиск по смыслу → ИИ отвечает по найденным постам со ссылками [#id].
+    {"answer", "ids" (на что опирался), "found" (все найденные), "note"}."""
+    question = (question or "").strip()[:300]
+    try:
+        found, note = await smart_search(question)
+    except Exception:
+        logger.exception("Ответ по архиву: поиск упал")
+        found, note = [], ""
+    found_ids = [r["id"] for r in found]
+    if not found:
+        return {"answer": "", "ids": [], "found": [], "note": "В архиве не нашёл ничего на эту тему."}
+    posts = [_ask_post(db.get_item(i) or r) for i, r in zip(found_ids, found)][:ASK_POSTS]
+    try:
+        res = await _cat.answer_from_posts(question, posts)
+    except Exception:
+        logger.exception("Ответ по архиву: ИИ упал")
+        res = None
+    if not res:
+        return {"answer": "", "ids": [], "found": found_ids,
+                "note": "Бесплатный ИИ сейчас занят — вот посты по теме, ответ можно спросить чуть позже."}
+    shown = {p["id"] for p in posts}
+    cited = [i for i in res["ids"] if i in shown]
+    for m in re.findall(r"\[#(\d+)\]", res["answer"]):
+        if int(m) in shown and int(m) not in cited:
+            cited.append(int(m))
+    logger.info("Ответ по архиву %r: найдено %s, опирался на %s", question[:60], len(found_ids), cited)
+    return {"answer": res["answer"], "ids": cited, "found": found_ids, "note": note}
+
+
+def _ask_view(question: str, res: dict) -> tuple[str, list]:
+    ans = re.sub(r"\[#(\d+)\]", r"#\1", res.get("answer") or "")
+    text = f"❓ {_fmt_short(question, 200)}\n\n" + (ans or res.get("note") or "Не нашёл ответа.")
+    ids = list(res.get("ids") or [])
+    ids += [i for i in res.get("found") or [] if i not in ids]
+    items = [x for x in (db.get_item(i) for i in ids[:ASK_POSTS]) if x]
+    if items:
+        text += "\n\n📌 Посты, на которые опирался ответ:" if res.get("ids") else "\n\n📌 Посты по теме:"
+    rows = _found_rows(items)
+    rows.append([Button.inline("❓ Спросить ещё", data="ask"), Button.inline("◀️ Назад", data="back_to_cats")])
+    return text[:4000], rows
+
+
+async def do_ask(event, question: str):
+    question = (question or "").strip()
+    if not question:
+        await ask_prompt(event)
+        return
+    progress = await event.respond(f"❓ Ищу ответ в архиве: «{_fmt_short(question, 60)}»…", parse_mode=None)
+    res = await ask_archive(question)
+    text, rows = _ask_view(question, res)
+    try:
+        await _MsgProxy(event.chat_id, progress.id).edit(text, buttons=rows, parse_mode=None, link_preview=False)
+    except Exception:
+        await event.respond(text, buttons=rows, parse_mode=None, link_preview=False)
+
+
+async def ask_prompt(event):
+    q = ("❓ Спроси что-нибудь о своём архиве — текстом или голосовым. ИИ найдёт посты и ответит по ним.\n"
+         "Например: «какой рецепт пасты я сохранял?», «что советовали про ноутбуки?», "
+         "«какие игры я хотел купить?»")
+    sid = pending.push(event.chat_id, {"kind": "ask", "msg_id": None}, "❓ Вопрос по архиву",
+                       replay={"kind": "text", "text": q})
+    msg = await event.respond(q, buttons=[[Button.inline("❌ Отмена", data="cancel_action")]])
+    pending.set_msg(event.chat_id, sid, msg.id)
+
+
+async def web_ask(uid: int, question: str) -> dict:
+    if not (question or "").strip():
+        return {"error": "Напиши вопрос"}
+    return await ask_archive(question)
 
 
 async def cmd_search(event, args):
@@ -2785,6 +2861,18 @@ async def cmd_export(event):
         await event.respond("❌ Не удалось выгрузить экспорт.", buttons=main_keyboard())
 
 
+async def _drop_prompt(event, text: str) -> None:
+    """Убрать отменённый вопрос из чата; если удалить нельзя — подписать его."""
+    try:
+        await event.delete()
+        await event.answer(text)
+    except Exception:
+        try:
+            await event.edit(text, buttons=None)
+        except Exception:
+            pass
+
+
 async def _prompt(event, text: str):
     return await event.respond(text, buttons=[Button.inline("❌ Отмена", data="cancel_action")])
 
@@ -2818,8 +2906,8 @@ async def _route_edit(proxy, data_s: str):
         await show_tags_section(proxy)
     elif data_s == "tags_manage":
         await show_tags_manage(proxy)
-    elif data_s.startswith("view:"):
-        await show_item_view(proxy, int(data_s.split(":", 1)[1]))
+    elif data_s.startswith(("view:", "card:")):
+        await show_item_view(proxy, int(data_s.split(":", 1)[1]), edit=True)
     elif data_s.startswith("fold|"):
         await show_folder_page(proxy, data_s.split("|", 1)[1])
     elif data_s.startswith("selmode|"):
@@ -2913,6 +3001,8 @@ async def on_new_message(event):
             await show_cleanup(event)
         elif cmd in ("/calendar", "/cal"):
             await show_calendar(event)
+        elif cmd in ("/ask", "/q"):
+            await do_ask(event, text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else "")
         elif cmd == "/anime":
             await event.respond("📺 Смотрю на Shikimori…")
             await check_watch(db.current_user_id() or event.sender_id, "anime", show_all=True, chat_id=event.chat_id)
@@ -2960,6 +3050,7 @@ async def on_new_message(event):
             "«что я сохранял про PS5 в октябре».",
             buttons=[
                 [Button.inline("🤖 По смыслу", data="search_smart"), Button.inline("🕐 По дате", data="search_date")],
+                [Button.inline("❓ Спросить архив — ИИ ответит по постам", data="ask")],
                 [Button.inline("❌ Отмена", data="search_cancel")],
             ],
         )
@@ -3014,7 +3105,7 @@ async def on_new_message(event):
                 logger.info("PENDING %s auto-cancelled (new post arrives)", pending_kind)
                 await _delete_pending_prompt(event.client, msg.chat_id, popped)
             else:
-                if (pending_kind in ("comment", "remind_custom") and not text and not getattr(msg, "fwd_from", None)
+                if (pending_kind in ("comment", "remind_custom", "ask") and not text and not getattr(msg, "fwd_from", None)
                         and (getattr(msg, "voice", None) or getattr(msg, "video_note", None))):
                     text = await _voice_to_text(msg)
                     if not text:
@@ -3415,6 +3506,34 @@ async def _handle_pending_action(event, act: dict, text: str):
             else:
                 await event.respond(f"✅ Готово: «{result['category']}» — {result['summary']}")
             await show_item_view(event, item_id)
+            return
+
+        if kind == "ask":
+            await do_ask(event, text)
+            return
+
+        if kind in ("coll_new", "coll_rename"):
+            name = " ".join((text or "").split())[:40]
+            if not name:
+                await event.respond("Название пустое — подборку не трогаю.")
+                return
+            target = str(act.get("target") or "")
+            if kind == "coll_rename":
+                coll_rename(target, name)
+                await event.respond(f"✏️ Теперь подборка называется «{name}».")
+                await show_coll(event, target, edit=False)
+                return
+            cid = coll_create(name)
+            if not cid:
+                await event.respond("Не вышло: подборок уже 60 — удали ненужные.")
+                return
+            if target.isdigit() and int(target) and db.get_item(int(target)):
+                coll_toggle(cid, [int(target)], True)
+                await event.respond(f"🧩 Подборка «{name}» готова, пост #{target} в ней.")
+                await show_coll_picker(event, int(target), edit=False)
+            else:
+                await event.respond(f"🧩 Подборка «{name}» готова. Добавляй посты кнопкой «🧩 В подборку» в карточке поста.")
+                await show_colls(event, edit=False)
             return
 
         if kind == "remind_custom":
@@ -3955,7 +4074,7 @@ def _auto_order_apply(plan: dict) -> list[str]:
         lines.append("\nУбраны лишние папки:")
         lines.extend(dissolved_lines)
 
-    sub = _subfolders_apply([p for p in plan.get("subfolders", []) if id(p) not in plan.get("skip_sub", set())]) if plan.get("subfolders") else []
+    sub = _subfolders_apply([p for p in plan.get("subfolders", []) if str(id(p)) not in plan.get("skip_sub", set())]) if plan.get("subfolders") else []
     if sub:
         lines.append("\n🧩 Подпапки:")
         lines.extend(sub)
@@ -4005,6 +4124,93 @@ def _auto_order_buttons(plan: dict) -> list:
     return rows
 
 
+AUTO_UNDO_TTL = 7 * 24 * 3600   # отчёт приходит без звука — даём неделю заметить и отменить
+
+
+def _undo_diff(before: dict, after: dict) -> tuple[dict, dict]:
+    """Только изменившиеся строки снимков: хранится в настройках и переживает перезапуск Render."""
+    b2, a2 = {}, {}
+    for name in before:
+        b, a = {json.dumps(r) for r in before[name]}, {json.dumps(r) for r in after.get(name, [])}
+        b2[name] = [r for r in before[name] if json.dumps(r) not in a]
+        a2[name] = [r for r in after.get(name, []) if json.dumps(r) not in b]
+    return b2, a2
+
+
+def _auto_undo_all() -> dict:
+    try:
+        d = json.loads(db.get_setting("auto_undo", "{}") or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _apply_with_undo(apply, sigs: list[str]) -> tuple[list[str], bool, str]:
+    """Выполняет сортировку и запоминает, как вернуть. (строки отчёта, изменилось ли что-то, ключ отмены)."""
+    before = db.structure_snapshot()
+    lines = apply()
+    b, a = _undo_diff(before, db.structure_snapshot())
+    _refresh_icon_overrides()
+    if not any(b.values()) and not any(a.values()):
+        return lines, False, ""
+    d = _auto_undo_all()
+    key = format(int(time.time() * 1000), "x")
+    d[key] = {"before": b, "after": a, "t": time.time(), "sigs": sigs}
+    db.set_setting("auto_undo", json.dumps(dict(sorted(d.items())[-3:]), ensure_ascii=False))
+    return lines, True, key
+
+
+def _auto_rejected() -> list[str]:
+    try:
+        return list(json.loads(db.get_setting("auto_rejected", "[]") or "[]"))
+    except Exception:
+        return []
+
+
+def _plan_sigs(plan: dict) -> list[str]:
+    """Пункты плана, которые будут выполнены, — чтобы отменённое не повторялось само."""
+    return ([f"m:{m['src']}>{m['dst']}" for m in plan.get("merges", []) if m["src"] not in plan.get("skip_merges", set())]
+            + [f"f:{n}>{f}" for f, names in plan.get("folders", {}).items() if f not in plan.get("skip_folders", set())
+               for n in names]
+            + [f"d:{d['path']}" for i, d in enumerate(plan.get("dissolve", [])) if i not in plan.get("skip_dis", set())]
+            + [f"s:{p.get('category')}>{p['topic']}" for p in plan.get("subfolders", [])
+               if str(id(p)) not in plan.get("skip_sub", set())])
+
+
+def _plan_drop_rejected(plan: dict) -> dict:
+    """Убирает из плана то, что пользователь уже отменял."""
+    no = set(_auto_rejected())
+    plan["merges"] = [m for m in plan.get("merges", []) if f"m:{m['src']}>{m['dst']}" not in no]
+    folders = {f: [n for n in names if f"f:{n}>{f}" not in no] for f, names in plan.get("folders", {}).items()}
+    plan["folders"] = {f: names for f, names in folders.items() if names}
+    plan["dissolve"] = [d for d in plan.get("dissolve", []) if f"d:{d['path']}" not in no]
+    plan["subfolders"] = [p for p in plan.get("subfolders", []) if f"s:{p.get('category')}>{p['topic']}" not in no]
+    return plan
+
+
+def _applied_buttons(key: str) -> list:
+    row = [Button.inline("📂 К папкам", data="back_to_cats")]
+    return [[Button.inline("↩️ Отменить", data=f"aundo:{key}")] + row] if key else [row]
+
+
+AUTO_APPLIED_TAIL = "\n\nСделал сразу, без вопроса. Вернуть как было — «↩️ Отменить» (неделю). Спрашивать заранее: ⚙️ Настройки."
+
+
+async def handle_auto_undo(event, key: str) -> None:
+    d = _auto_undo_all()
+    u = d.pop(key, None)
+    if not u or time.time() - u.get("t", 0) > AUTO_UNDO_TTL:
+        await event.answer("Отменить уже нельзя: прошло больше недели или отмена уже сделана.", alert=True)
+        return
+    n = db.restore_structure(u["before"], u["after"])
+    db.set_setting("auto_undo", json.dumps(d, ensure_ascii=False))
+    rej = _auto_rejected() + [x for x in u.get("sigs") or []]
+    db.set_setting("auto_rejected", json.dumps(list(dict.fromkeys(rej))[-300:], ensure_ascii=False))
+    _refresh_icon_overrides()
+    await event.edit(f"↩️ Вернул как было. Постов вернулось на прежние места: {n}. Само это больше не повторится.",
+                     buttons=[[Button.inline("📂 К папкам", data="back_to_cats")]], parse_mode=None)
+
+
 async def _auto_order_notify(client: TelegramClient, chat_id: int, user_id: int):
     db.set_current_user(user_id)
     _refresh_icon_overrides()
@@ -4013,10 +4219,20 @@ async def _auto_order_notify(client: TelegramClient, chat_id: int, user_id: int)
     _auto_order_busy[chat_id] = True
     try:
         lines, plan = await _auto_order_plan()
+        if plan:
+            plan = _plan_drop_rejected(plan)
+            lines = _plan_lines(plan)
         has_work = bool(plan.get("merges")) or bool(plan.get("folders")) or bool(plan.get("subfolders")) \
             or bool(plan.get("dissolve"))
         if not has_work:
             logger.info("Авто-порядок (auto): нечего делать — молчим (user=%s)", user_id)
+            return
+        if db.get_setting("auto_apply", "1") == "1":
+            lines, changed, key = _apply_with_undo(lambda: _auto_order_apply(plan), _plan_sigs(plan))
+            if changed:
+                asyncio.create_task(_icons_for_new())
+                await client.send_message(chat_id, "\n".join(lines)[:3800] + AUTO_APPLIED_TAIL,
+                                          buttons=_applied_buttons(key), parse_mode=None, silent=True)
             return
         if plan:
             auto_order_plan[chat_id] = plan
@@ -4369,7 +4585,7 @@ async def on_callback(event):
         if parts[0] == "remind":
             rows = [[Button.inline(f"⏰ {label}", data=f"remset:{item_id}:{k}")] for k, label in REMIND_CHOICES]
             rows.append([Button.inline("✍️ Своё время — напишу или скажу", data=f"remc:{item_id}")])
-            rows.append([Button.inline("◀️ Назад", data=f"view:{item_id}")])
+            rows.append([Button.inline("◀️ Назад", data=f"card:{item_id}")])
             await event.edit("⏰ Когда напомнить про этот пост? Готовые варианты — в 9:00 по Москве, "
                              "или назови своё время.", buttons=rows)
             return
@@ -4529,6 +4745,9 @@ async def on_callback(event):
             "• 🔎 Поиск по картинке — пришли фото с подписью «найди»: покажу её и похожие из архива\n"
             "• 🧹 /cleanup — уборка: мёртвые ссылки, копии и давно забытые посты, разбор по одному\n"
             "• 📅 /calendar — календарь: сколько сохранял по дням, посты за любой день\n"
+            "• 📌 Кнопка «В архив» для браузера — один клик на любом сайте, и ссылка в архиве («🛠 Сервис»)\n"
+            "• 🧩 Подборки — свои списки поверх папок («Подарки маме»): кнопка «🧩 В подборку» у поста, ссылка для друга\n"
+            "• ❓ /ask — вопрос по архиву: «какой рецепт пасты я сохранял?» — ИИ ответит по твоим постам\n"
             "• 📥 Закладки браузера — выгрузи их в браузере в HTML-файл и пришли файл боту\n"
             "• 📚 Архив с картинками и 🔗 Мои ссылки — архив в браузере и ссылки на папки для друзей\n"
             "• 🏷 Теги, 📡 Правила каналов («канал X всегда в папку Y»), 🔒 Заблокированные\n"
@@ -4614,6 +4833,10 @@ async def on_callback(event):
         await event.edit("\n".join(_plan_lines(plan)), buttons=_auto_order_buttons(plan))
         return
 
+    if data_s.startswith("aundo:"):
+        await handle_auto_undo(event, data_s.split(":", 1)[1])
+        return
+
     if data_s == "auto_order_apply":
         plan = auto_order_plan.pop(event.chat_id, None)
         if not plan:
@@ -4624,9 +4847,8 @@ async def on_callback(event):
         except Exception:
             pass
         await event.edit("⏳ Применяю...")
-        lines = _auto_order_apply(plan)
-        await event.edit("⚡ Готово:\n" + "\n".join(lines))
-        await event.respond("📂 Папки:", buttons=root_categories_keyboard(db.get_tree()))
+        lines, _changed, key = _apply_with_undo(lambda: _auto_order_apply(plan), _plan_sigs(plan))
+        await event.edit("\n".join(lines), buttons=_applied_buttons(key), parse_mode=None)
         return
 
     if data_s == "auto_order_cancel":
@@ -4671,8 +4893,8 @@ async def on_callback(event):
             pass
         await event.edit("⏳ Создаю подпапки...")
         lines = _subfolders_apply(plan)
-        await event.edit("🧩 Готово:\n" + ("\n".join(lines) if lines else "  Ничего не применено."))
-        await event.respond("📂 Папки:", buttons=root_categories_keyboard(db.get_tree()))
+        await event.edit("🧩 Готово:\n" + ("\n".join(lines) if lines else "  Ничего не применено."),
+                         buttons=[[Button.inline("📂 К папкам", data="back_to_cats")]])
         return
 
     if data_s == "subfolders_cancel":
@@ -4783,7 +5005,7 @@ async def on_callback(event):
             return
         db.set_item_locked(item_id, not item["locked"])
         await event.answer("Заблокировано 🔒" if not item["locked"] else "Разблокировано 🔓")
-        await show_item_view(event, item_id)
+        await show_item_view(event, item_id, edit=True)
         return
 
     if data_s.startswith("rencat|"):
@@ -4887,16 +5109,13 @@ async def on_callback(event):
 
     if data_s == "cancel_action":
         pending.pop(event.chat_id)
-        try:
-            await event.edit("❌ Действие отменено.")
-        except Exception:
-            pass
+        await _drop_prompt(event, "❌ Действие отменено.")
         return
 
     if data_s == "search_cancel":
         pending_search.pop(event.chat_id, None)
         try:
-            await event.edit("❌ Поиск отменён.")
+            await _drop_prompt(event, "❌ Поиск отменён.")
         except Exception:
             pass
         return
@@ -4906,6 +5125,19 @@ async def on_callback(event):
         await event.edit("🤖 Опиши, что ищешь, своими словами. Например: «мем где кот в коробке», "
                          "«видео с крысами», «что я сохранял про PS5 в октябре».",
                          buttons=[[Button.inline("❌ Отмена", data="search_cancel")]])
+        return
+
+    if data_s == "ask":
+        pending_search.pop(event.chat_id, None)
+        await ask_prompt(event)
+        return
+
+    if data_s == "askq":
+        q = smart_query.get(event.chat_id)
+        if not q:
+            await event.answer("Запрос устарел — спроси ещё раз", alert=True)
+            return
+        await do_ask(event, q)
         return
 
     if data_s == "ssearch":
@@ -4960,6 +5192,76 @@ async def on_callback(event):
     if data_s == "recat_stop":
         await _recat_stop(event)
         return
+
+    if data_s == "colls":
+        await show_colls(event)
+        return
+
+    if data_s in ("clipinfo", "clipnew"):
+        await show_clip_info(event, fresh=data_s == "clipnew")
+        return
+
+    if data_s.startswith(("colpick:", "colt:", "coln:", "col:", "colsh:", "colr:", "cold:", "coldy:")):
+        head, _, rest = data_s.partition(":")
+        if head == "colpick":
+            try:
+                iid = int(rest)
+            except ValueError:
+                return
+            if not db.get_item(iid):
+                await event.answer("Пост не найден", alert=True)
+                return
+            await show_coll_picker(event, iid)
+            return
+        if head == "colt":
+            sid, _, cid = rest.partition(":")
+            try:
+                iid = int(sid)
+            except ValueError:
+                return
+            c = _colls().get(cid)
+            if not c:
+                await event.answer("Подборка удалена", alert=True)
+                return
+            on = iid not in (c.get("ids") or [])
+            coll_toggle(cid, [iid], on)
+            await event.answer(f"🧩 Добавил в «{c['name']}»" if on else f"Убрал из «{c['name']}»")
+            await show_coll_picker(event, iid)
+            return
+        if head in ("coln", "colr"):
+            target = rest
+            if head == "colr" and target not in _colls():
+                await event.answer("Подборка удалена", alert=True)
+                return
+            q = ("✏️ Новое название подборки?" if head == "colr" else
+                 "🧩 Как назвать подборку? Например: «Подарки маме», «На отпуск», «Посмотреть с друзьями».")
+            sid = pending.push(event.chat_id, {"kind": "coll_rename" if head == "colr" else "coll_new",
+                                               "target": target, "msg_id": None},
+                               "🧩 Название подборки", replay={"kind": "text", "text": q})
+            msg = await event.respond(q, buttons=[[Button.inline("❌ Отмена", data="cancel_action")]])
+            pending.set_msg(event.chat_id, sid, msg.id)
+            return
+        if head == "col":
+            await show_coll(event, rest)
+            return
+        if head == "colsh":
+            await share_collection(event, rest)
+            return
+        if head == "cold":
+            c = _colls().get(rest)
+            if not c:
+                await event.answer("Подборка уже удалена", alert=True)
+                return
+            await event.edit(f"🗑 Удалить подборку «{c['name']}»?\n\nСами посты останутся в своих папках — "
+                             "пропадёт только список. Ссылка на подборку перестанет работать.",
+                             buttons=[[Button.inline("🗑 Да, удалить подборку", data=f"coldy:{rest}")],
+                                      [Button.inline("◀️ Нет", data=f"col:{rest}")]], parse_mode=None)
+            return
+        if head == "coldy":
+            coll_delete(rest)
+            await event.answer("🗑 Подборка удалена, посты на месте")
+            await show_colls(event)
+            return
 
     if data_s == "nodata_show":
         await show_nodata(event)
@@ -5728,7 +6030,12 @@ async def on_callback(event):
     if data_s.startswith("cf_selall|"):
         root = data_s.split("|", 1)[1]
         tree = _tree_with_tags()
-        children = _find_folder(tree, root)["children"] if root else tree
+        node = _find_folder(tree, root) if root else None
+        if root and not node:   # старое сообщение: папку с тех пор переименовали или убрали
+            await event.answer("Этой папки уже нет — показываю папки заново", alert=True)
+            await show_root_page(event)
+            return
+        children = node["children"] if root else tree
         st = cf_sel.setdefault(event.chat_id, {"sel": set(), "root": root})
         for node in children:
             key = f"cat|{node['category']}" if node["type"] == "cat" else f"fold|{node['path']}"
@@ -5887,9 +6194,9 @@ async def on_callback(event):
         await cmd_pending(event)
         return
 
-    if data_s.startswith("view:"):
+    if data_s.startswith(("view:", "card:")):
         item_id = int(data_s.split(":")[1])
-        await show_item_view(event, item_id)
+        await show_item_view(event, item_id, edit=data_s.startswith("card:"))
         return
 
     if data_s.startswith("recat:"):
@@ -5914,23 +6221,20 @@ async def on_callback(event):
         old_cat = item["category"]
         txt = await _recat_text(item)
         if not txt:
-            await show_item_view(event, item_id)
-            await event.respond(f"❌ Пост #{item_id}: не из чего распознавать — нет текста, а картинку описать "
-                                "не удалось. Попробуй позже или «✍️ Уточнить».")
+            await show_item_view(event, item_id, edit=True, note="❌ Не из чего распознавать — нет текста, а картинку "
+                                 "описать не удалось. Попробуй позже или «✍️ Уточнить».")
             return
         result = await _ai_categorize(txt, item["content_type"], item["source_channel"], exclude_id=item_id)
         if result is None:
             # раньше при сбое Groq пост молча улетал в «Другое»
-            await show_item_view(event, item_id)
-            await event.respond(f"⏳ Пост #{item_id}: ИИ сейчас перегружен или кончился бесплатный запас — "
-                                "попробуй через минуту. Пост остался как был.")
+            await show_item_view(event, item_id, edit=True, note="⏳ ИИ сейчас перегружен или кончился бесплатный "
+                                 "запас — попробуй через минуту. Пост остался как был.")
             return
         db.update_item_category(item_id, result["category"], result["summary"])
         try:
-            await show_item_view(event, item_id)
             moved = (f"перенёс из «{old_cat}» в «{result['category']}»" if result["category"] != old_cat
                      else f"остался в «{old_cat}», обновил описание")
-            await event.respond(f"✅ Пост #{item_id} перераспознан: {moved}.", buttons=main_keyboard())
+            await show_item_view(event, item_id, edit=True, note=f"✅ Перераспознал: {moved}.")
         except Exception as e:
             logger.error("Не удалось обновить сообщение после перераспознавания: %s", e)
         return
@@ -6081,7 +6385,7 @@ async def on_callback(event):
         await event.edit(
             "\n".join(lines),
             buttons=[
-                [Button.inline("◀️ К посту", data=f"view:{item_id}")],
+                [Button.inline("◀️ К посту", data=f"card:{item_id}")],
                 [Button.inline("❌ Закрыть", data="dismiss")],
             ],
         )
@@ -6117,7 +6421,7 @@ async def on_callback(event):
         db.update_item_category(int(item_id_str), category)
         if db.should_lock("move"):
             db.set_item_locked(int(item_id_str), True)
-        await show_item_view(event, int(item_id_str))
+        await show_item_view(event, int(item_id_str), edit=True)
         await _note_manual_move(event, [int(item_id_str)], category)
         return
 
@@ -6380,6 +6684,113 @@ def _mark_new(items: list[dict]) -> list[dict]:
     return items
 
 
+COLL_MAX = 60
+
+
+def _colls() -> dict:
+    """🧩 Подборки: {cid: {"name", "ids": [id поста], "created"}} — пост может лежать в нескольких."""
+    try:
+        d = json.loads(db.get_setting("collections", "{}") or "{}")
+        return {k: v for k, v in d.items() if isinstance(v, dict) and v.get("name")} if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _colls_set(d: dict) -> None:
+    db.set_setting("collections", json.dumps(d, ensure_ascii=False))
+
+
+def coll_create(name: str) -> str | None:
+    name = " ".join((name or "").split())[:40]
+    if not name:
+        return None
+    d = _colls()
+    for cid, c in d.items():
+        if c["name"].casefold() == name.casefold():
+            return cid
+    if len(d) >= COLL_MAX:
+        return None
+    import secrets as _secrets
+    cid = _secrets.token_urlsafe(6).replace("-", "x").replace("_", "y")
+    d[cid] = {"name": name, "ids": [], "created": int(time.time())}
+    _colls_set(d)
+    return cid
+
+
+def coll_toggle(cid: str, item_ids: list[int], on: bool) -> bool:
+    d = _colls()
+    if cid not in d:
+        return False
+    ids = [i for i in d[cid].get("ids") or [] if isinstance(i, int)]
+    for iid in item_ids:
+        if on and iid not in ids and db.get_item(iid):
+            ids.insert(0, iid)
+        elif not on and iid in ids:
+            ids.remove(iid)
+    d[cid]["ids"] = ids[:2000]
+    _colls_set(d)
+    return True
+
+
+def coll_rename(cid: str, name: str) -> bool:
+    name = " ".join((name or "").split())[:40]
+    d = _colls()
+    if cid not in d or not name:
+        return False
+    d[cid]["name"] = name
+    _colls_set(d)
+    return True
+
+
+def coll_delete(cid: str) -> bool:
+    d = _colls()
+    if d.pop(cid, None) is None:
+        return False
+    _colls_set(d)
+    shares = _shares()
+    for sid in [k for k, v in shares.items() if v.get("kind") == "coll" and v.get("val") == cid]:
+        shares.pop(sid)   # ссылка на удалённую подборку перестаёт работать
+    _shares_set(shares)
+    return True
+
+
+def coll_items(cid: str) -> list[int]:
+    """Живые посты подборки (удалённые в корзину не показываем, но и не забываем: вернутся — снова в подборке)."""
+    c = _colls().get(cid) or {}
+    return [i for i in c.get("ids") or [] if isinstance(i, int) and db.get_item(i)]
+
+
+def colls_public() -> dict:
+    """Для архива: {cid: {"n": имя, "ids": [...]}} только живые посты."""
+    live = set(db.get_item_ids())
+    return {cid: {"n": c["name"], "ids": [i for i in c.get("ids") or [] if i in live]} for cid, c in _colls().items()}
+
+
+def web_coll(uid: int, body: dict) -> dict:
+    """Правка подборок из приложения: do = toggle | new | rename | delete."""
+    act = str(body.get("do") or "")
+    cid = str(body.get("cid") or "")[:20]
+    raw = body.get("ids") if isinstance(body.get("ids"), list) else [body.get("id")]
+    ids = [int(x) for x in raw if isinstance(x, int) or (isinstance(x, str) and x.isdigit())][:500]
+    if act == "new":
+        cid = coll_create(str(body.get("name") or ""))
+        if not cid:
+            return {"error": "Не вышло: пустое название или уже 60 подборок"}
+        if ids:
+            coll_toggle(cid, ids, True)
+    elif act == "toggle":
+        if not coll_toggle(cid, ids, bool(body.get("on"))):
+            return {"error": "Подборка не найдена"}
+    elif act == "rename":
+        if not coll_rename(cid, str(body.get("name") or "")):
+            return {"error": "Не вышло"}
+    elif act == "delete":
+        coll_delete(cid)
+    else:
+        return {"error": "?"}
+    return {"ok": True, "cid": cid, "cols": colls_public()}
+
+
 def _shares() -> dict:
     try:
         data = json.loads(db.get_setting("shares", "{}") or "{}")
@@ -6394,15 +6805,23 @@ def _shares_set(d: dict) -> None:
 
 def get_share(sid: str) -> dict | None:
     sh = _shares().get(sid)
+    if isinstance(sh, dict) and sh.get("kind") == "coll":
+        c = _colls().get(sh.get("val"))
+        return {"kind": "coll", "val": sh["val"], "name": c["name"], "ids": c.get("ids") or []} if c else None
     return sh if isinstance(sh, dict) and sh.get("kind") in ("folder", "cat") else None
 
 
 def _share_target_title(sh: dict) -> str:
+    if sh.get("kind") == "coll":
+        return "🧩 " + ((_colls().get(sh.get("val")) or {}).get("name") or "подборка")
     return sh["val"].rpartition("/")[2] if sh["kind"] == "folder" else sh["val"]
 
 
 async def share_folder(event, kind: str, val: str) -> None:
     """«🔗 Поделиться»: ссылка на страницу только с этой папкой (одна ссылка на папку)."""
+    if kind == "coll":
+        await share_collection(event, val)
+        return
     if (kind == "folder" and db.in_private(val)) or (kind == "cat" and val in db.private_categories()):
         await event.answer("🔐 Это личная папка — ссылкой для друзей ей не поделиться", alert=True)
         return
@@ -6559,6 +6978,39 @@ class _WebEvent:
         return _NS(id=self.cap.uid, first_name="", last_name="", username=None, bot=False)
 
 
+def _install_quiet(cl) -> None:
+    """Всё, что бот присылает, — без звука. Со звуком только то, где передали silent=False:
+    твои напоминания и тревоги (архив пуст, копии не делаются)."""
+    if cl is None or getattr(cl, "_quiet_on", False):
+        return
+
+    def wrap(fn):
+        async def call(*a, **kw):
+            if kw.get("silent") is None:
+                kw["silent"] = True
+            return await fn(*a, **kw)
+        return call
+
+    for name in ("send_message", "send_file", "forward_messages"):
+        setattr(cl, name, wrap(getattr(cl, name)))
+    cl._quiet_on = True
+
+
+# Письма, которые бот больше не шлёт сам (выбор пользователя 22.12.2026) — включить можно в настройках
+QUIET_OFF = ("weekly_digest", "monthly_digest", "on_this_day", "daily_read", "game_deals", "anime_watch", "github_watch")
+
+
+def apply_quiet_defaults() -> bool:
+    """Один раз на архив: выключить лишние письма. Дальше решает только «⚙️ Настройки»."""
+    if db.get_setting("quiet_v1", "") == "1":
+        return False
+    for k in QUIET_OFF:
+        db.set_setting(k, "0")
+    db.set_setting("quiet_v1", "1")
+    logger.info("Тихий режим: выключены письма %s", ", ".join(QUIET_OFF))
+    return True
+
+
 def _install_web_capture() -> None:
     """Перехват отправки в чат на время вызова из приложения (только для вызывающей задачи)."""
     if client is None or getattr(client, "_web_cap_on", False):
@@ -6640,6 +7092,10 @@ async def _web_cmd(ev: "_WebEvent", name: str) -> None:
         await show_cleanup(ev, uid)
     elif name == "calendar":
         await show_calendar(ev)
+    elif name == "ask":
+        await ask_prompt(ev)
+    elif name == "colls":
+        await show_colls(ev, edit=False)
     elif name == "fav":
         await show_favorites(ev)
     elif name == "month":
@@ -7089,7 +7545,7 @@ async def show_similar(event, item_id: int):
         text = head + f" — {len(rows)}.\n\n🖼 похожая картинка · 🏷 те же темы · 🔤 общие слова"
     else:
         text = head + ": ничего похожего не нашёл."
-    rows.append([Button.inline("◀️ К посту", data=f"view:{item_id}")])
+    rows.append([Button.inline("◀️ К посту", data=f"card:{item_id}")])
     await event.respond(text, buttons=rows, parse_mode=None)
 
 
@@ -7301,7 +7757,7 @@ def _checklist_view(item_id: int, cl: dict) -> tuple[str, list]:
     if not items:
         return ("☑️ В этом посте нет списка, который стоит отмечать галочками (рецепта, шагов или подборки).",
                 [[Button.inline("🔁 Всё равно попробовать ещё раз", data=f"ckr:{item_id}")],
-                 [Button.inline("◀️ К посту", data=f"view:{item_id}")]])
+                 [Button.inline("◀️ К посту", data=f"card:{item_id}")]])
     done_n = sum(1 for x in items if x[1])
     rows, grp = [], None
     for k, (text, on, g) in enumerate(items):
@@ -7311,7 +7767,7 @@ def _checklist_view(item_id: int, cl: dict) -> tuple[str, list]:
         rows.append([Button.inline(f"{'✅' if on else '⬜'} {_fmt_short(text, 60)}", data=f"ckt:{item_id}:{k}")])
     rows.append([Button.inline("📤 Текстом — переслать", data=f"ckx:{item_id}"),
                  Button.inline("🔁 Заново", data=f"ckr:{item_id}")])
-    rows.append([Button.inline("◀️ К посту", data=f"view:{item_id}")])
+    rows.append([Button.inline("◀️ К посту", data=f"card:{item_id}")])
     return f"☑️ {cl.get('t') or 'Список'}\nОтмечено {done_n} из {len(items)} · нажимай на пункты", rows
 
 
@@ -7352,7 +7808,7 @@ async def handle_checklist_cb(event, data_s: str) -> None:
         cl = await checklist_for(item_id, fresh=(head == "ckr"))
         if cl is None:
             await _MsgProxy(event.chat_id, note.id).edit("☑️ Бесплатный ИИ сейчас занят — попробуй чуть позже.",
-                                                         buttons=[[Button.inline("◀️ К посту", data=f"view:{item_id}")]])
+                                                         buttons=[[Button.inline("◀️ К посту", data=f"card:{item_id}")]])
             return
         text, rows = _checklist_view(item_id, cl)
         await _MsgProxy(event.chat_id, note.id).edit(text, buttons=rows)
@@ -7482,10 +7938,12 @@ async def check_watch(uid: int, kind: str, show_all: bool = False, chat_id: int 
     chat = chat_id or uid
     if kind == "anime":
         targets = watchers.anime_ids(db.article_links("shikimori"))
-        got = await watchers.fetch_anime(list(targets))
+        got = await (watchers.in_parallel(watchers.fetch_anime, list(targets)) if show_all
+                     else watchers.fetch_anime(list(targets)))
     else:
         targets = watchers.github_repos(db.article_links("github.com"))
-        got = await watchers.fetch_releases(list(targets))
+        got = await (watchers.in_parallel(watchers.fetch_releases, list(targets)) if show_all
+                     else watchers.fetch_releases(list(targets)))
     title = "📺 Аниме из архива" if kind == "anime" else "⬆️ Программы из архива (GitHub)"
     if not targets:
         if show_all:
@@ -7531,6 +7989,8 @@ async def check_watch(uid: int, kind: str, show_all: bool = False, chat_id: int 
                 len(lines))
     if lines:
         head = title + (":" if show_all else " — новое:")
+        if show_all and len(got) < len(targets):
+            head += f"\n(ответили {len(got)} из {len(targets)}, остальные — в другой раз)"
         await client.send_message(chat, head + "\n\n" + "\n".join(lines[:25]), buttons=rows or None,
                                   parse_mode=None, link_preview=False)
     elif show_all:
@@ -7640,7 +8100,8 @@ async def check_game_deals(uid: int, show_all: bool = False, chat_id: int | None
         state = json.loads(db.get_setting("steam_prices", "{}") or "{}")
     except Exception:
         state = {}
-    prices = await gamedeals.fetch_prices(list(apps))
+    prices = await (watchers.in_parallel(gamedeals.fetch_prices, list(apps)) if show_all
+                    else gamedeals.fetch_prices(list(apps)))
     lines, rows = [], []
     for appid, g in prices.items():
         prev = state.get(str(appid)) or {}
@@ -7662,8 +8123,11 @@ async def check_game_deals(uid: int, show_all: bool = False, chat_id: int | None
         await client.send_message(chat_id or uid, head + "\n\n" + "\n".join(lines[:20]), buttons=rows or None,
                                   parse_mode=None, link_preview=False)
     elif show_all:
-        await client.send_message(chat_id or uid, f"🎮 Слежу за {len(apps)} играми из архива — скидок сейчас нет. "
-                                                  "Как появятся — напишу.", parse_mode=None)
+        text = (f"🎮 Проверил игры из архива: {len(prices)} из {len(apps)} — скидок сейчас нет." if prices else
+                "🎮 Steam сейчас не ответил — попробуй чуть позже.")
+        if db.get_setting("game_deals", "1") == "1":
+            text += " Как появятся — напишу."
+        await client.send_message(chat_id or uid, text, parse_mode=None)
     return len(apps)
 
 
@@ -7989,7 +8453,7 @@ async def reminders_loop():
                             parse_mode=None, buttons=[
                                 [Button.inline("👁 Открыть пост", data=f"view:{item['id']}"),
                                  Button.inline("⏰ Ещё через неделю", data=f"remset:{item['id']}:w")],
-                            ])
+                            ], silent=False)
                         finished.append(r)
                         await send_item_to_chat(chat, item["id"])
                     except Exception as e:
@@ -8018,7 +8482,9 @@ async def reminders_loop():
         await asyncio.sleep(300)
 
 
-async def show_item_view(event, item_id: int):
+async def show_item_view(event, item_id: int, edit: bool = False, note: str = ""):
+    """Карточка поста. edit — в этом же сообщении («◀️ Назад», замок, перенос…), иначе — новым
+    сообщением-ответом на сам пост (открыли из списка). note — строка-итог над карточкой."""
     item = db.get_item(item_id)
     if not item:
         try:
@@ -8042,18 +8508,26 @@ async def show_item_view(event, item_id: int):
     buttons = view_keyboard(item_id, item["category"], item["locked"], _remind_label(rem["due"]) if rem else None,
                             article=_has_article(item_id), fav=item_id in db.favorites(),
                             foreign=postctx.is_foreign(item.get("original_text") or ""))
+    if note:
+        text = f"{note}\n\n{text}"
     mark_seen(item_id)
     chat_id = item.get("chat_id") or getattr(event, "chat_id", None)
+    if edit:
+        try:
+            await event.edit(text, buttons=buttons)
+            return
+        except Exception as e:
+            if "NotModified" in type(e).__name__:
+                return
+            logger.info("Карточка #%s: правка сообщения не вышла (%s) — шлю новым", item_id, type(e).__name__)
     if chat_id and item.get("message_id"):
         try:
-            sent = await client.send_message(chat_id, text, buttons=buttons, reply_to=item["message_id"])
-            _detached_views.add((chat_id, sent.id))
+            await client.send_message(chat_id, text, buttons=buttons, reply_to=item["message_id"])
             return
         except Exception as e:
             logger.warning("Не удалось ответить на исходный пост: %s", e)
     try:
-        sent = await client.send_message(chat_id or getattr(event, "chat_id", None), text, buttons=buttons)
-        _detached_views.add((chat_id or getattr(event, "chat_id", None), sent.id))
+        await client.send_message(chat_id or getattr(event, "chat_id", None), text, buttons=buttons)
     except Exception:
         try:
             await event.edit(text, buttons=buttons)
@@ -8701,6 +9175,24 @@ async def assistant_weekly(uid: int) -> bool:
     if not ok:
         logger.info("Еженедельная уборка (user=%s): порядок, писать нечего", uid)
         return False
+    no = set(_auto_rejected())
+    ok = [a for a in ok if f"a:{a['text']}" not in no]
+    if not ok:
+        return False
+    if db.get_setting("auto_apply", "1") == "1":
+        # перераспознавание целой папки само не запускаем: его «Отменить» не вернёт
+        chosen = [a for a in ok if a["op"] != "recat_category"]
+        if not chosen:
+            return False
+        lines, changed, key = _apply_with_undo(
+            lambda: assistant.apply_plan(chosen, cleanup=db.get_setting("cleanup_empty", "1") == "1")[0],
+            [f"a:{a['text']}" for a in chosen])
+        if not changed:
+            return False
+        asyncio.create_task(_icons_for_new())
+        await client.send_message(uid, "🤖 Порядок в папках раз в неделю:\n" + "\n".join(lines)[:3700] + AUTO_APPLIED_TAIL,
+                                  buttons=_applied_buttons(key), parse_mode=None, silent=True)
+        return True
     sess = {"history": [("assistant", res["reply"])], "ids": [], "plan": ok, "bad": [], "off": set(),
             "msg_id": None, "until": time.time() + 3 * 86400, "talk_until": 0}
     assistant_sessions[uid] = sess
@@ -9397,6 +9889,100 @@ def _nodata_set(chat_id: int, ids: list[int] | None) -> None:
     db.set_setting("nodata_last", json.dumps(d))
 
 
+def _coll_picker(item_id: int) -> tuple[str, list]:
+    d = _colls()
+    text = (f"🧩 Подборки для поста #{item_id}\n\n"
+            "Подборка — это свой список поверх папок: пост остаётся в своей папке и может лежать в нескольких "
+            "подборках сразу («Подарки маме», «На отпуск»). Нажми, чтобы добавить или убрать.")
+    rows = []
+    for cid, c in sorted(d.items(), key=lambda kv: -kv[1].get("created", 0)):
+        on = item_id in (c.get("ids") or [])
+        rows.append([Button.inline(f"{'✅' if on else '⬜'} {_fmt_short(c['name'], 34)} ({len(c.get('ids') or [])})",
+                                   data=f"colt:{item_id}:{cid}")])
+    rows.append([Button.inline("➕ Новая подборка", data=f"coln:{item_id}")])
+    rows.append([Button.inline("◀️ К посту", data=f"card:{item_id}")])
+    return text, rows
+
+
+async def show_coll_picker(event, item_id: int, edit: bool = True):
+    text, rows = _coll_picker(item_id)
+    try:
+        if not edit:
+            raise LookupError
+        await event.edit(text, buttons=rows, parse_mode=None)
+    except Exception:
+        await event.respond(text, buttons=rows, parse_mode=None)
+
+
+async def show_colls(event, edit: bool = True):
+    d = _colls()
+    if d:
+        text = ("🧩 Подборки — свои списки поверх папок. Добавить пост — кнопкой «🧩 В подборку» в его карточке. "
+                "Подборкой можно поделиться ссылкой.")
+    else:
+        text = ("🧩 Подборок пока нет.\n\nПодборка — свой список поверх папок: «Подарки маме», «На отпуск», "
+                "«Посмотреть с друзьями». Пост остаётся в своей папке и может лежать в нескольких подборках. "
+                "Создай подборку здесь или кнопкой «🧩 В подборку» в карточке поста.")
+    rows = [[Button.inline(f"🧩 {_fmt_short(c['name'], 34)} ({len(coll_items(cid))})", data=f"col:{cid}")]
+            for cid, c in sorted(d.items(), key=lambda kv: -kv[1].get("created", 0))]
+    rows.append([Button.inline("➕ Новая подборка", data="coln:0")])
+    rows.append([Button.inline("◀️ Назад", data="back_to_cats")])
+    try:
+        if not edit:
+            raise LookupError
+        await event.edit(text, buttons=rows, parse_mode=None)
+    except Exception:
+        await event.respond(text, buttons=rows, parse_mode=None)
+
+
+async def show_coll(event, cid: str, edit: bool = True):
+    c = _colls().get(cid)
+    if not c:
+        await event.answer("Подборка удалена", alert=True)
+        return
+    ids = coll_items(cid)
+    items = [db.get_item(i) for i in ids]
+    text = (f"🧩 {c['name']} — {len(ids)} {_plural_posts(len(ids))}" if ids else
+            f"🧩 {c['name']}\n\nПока пусто. Добавить пост — кнопкой «🧩 В подборку» в его карточке.")
+    rows = _found_rows(items)
+    if len(items) > 30:
+        text += "\n(показаны первые 30 — все видны в архиве «📚 Архив»)"
+    rows.append([Button.inline("🔗 Поделиться", data=f"colsh:{cid}"), Button.inline("✏️ Переименовать", data=f"colr:{cid}")])
+    rows.append([Button.inline("🗑 Удалить подборку", data=f"cold:{cid}"), Button.inline("◀️ Все подборки", data="colls")])
+    try:
+        if not edit:
+            raise LookupError
+        await event.edit(text, buttons=rows, parse_mode=None)
+    except Exception:
+        await event.respond(text, buttons=rows, parse_mode=None)
+
+
+async def share_collection(event, cid: str) -> None:
+    c = _colls().get(cid)
+    if not c:
+        await event.answer("Подборка удалена", alert=True)
+        return
+    shares = _shares()
+    sid = next((k for k, v in shares.items() if v.get("kind") == "coll" and v.get("val") == cid), None)
+    if not sid:
+        import secrets as _secrets
+        sid = _secrets.token_urlsafe(9)
+        shares[sid] = {"kind": "coll", "val": cid, "created": int(time.time())}
+        _shares_set(shares)
+    uid = db.current_user_id() or event.sender_id
+    link = webarchive.share_link(uid, sid)
+    if not link:
+        await event.respond("🔗 Не получилось: у сервера не задан адрес (PUBLIC_URL).")
+        return
+    n = len(coll_items(cid))
+    await event.respond(
+        f"🔗 Ссылка на подборку «{c['name']}» ({n} пост.):\n{link}\n\n"
+        "Кто откроет — увидит только посты этой подборки: плитку, превью и тексты. Посты из 🔐 личных папок "
+        "не видны никогда. Новые посты в подборке появятся по той же ссылке. Отозвать — кнопкой ниже.",
+        parse_mode=None, link_preview=False,
+        buttons=[[Button.url("🌐 Открыть", link)], [Button.inline("🚫 Отозвать ссылку", data=f"unshare:{sid}")]])
+
+
 async def show_nodata(event):
     ids = _nodata_get(event.chat_id)
     if not ids:                         # старая кнопка после перезапуска — находим такие посты заново
@@ -9417,6 +10003,32 @@ async def show_nodata(event):
         await event.edit(text, buttons=rows, parse_mode=None)
     except Exception:
         await event.respond(text, buttons=rows, parse_mode=None)
+
+
+RECAT_LOG_MAX = 40     # сколько постов помнить для отчёта
+RECAT_REPORT_SHOW = 8  # сколько из них назвать
+
+
+def _recat_report(log: list, done: int) -> tuple[str, list]:
+    """Что именно изменилось: «#812 Вышел сериал… — «Другое» → «Сериалы»» и кнопки открыть.
+    Сначала те, что переехали в другую папку."""
+    seen = []
+    for iid, old in log or []:
+        it = db.get_item(iid)
+        if it:
+            seen.append((it, old))
+    seen.sort(key=lambda x: x[0]["category"] == x[1])
+    shown = seen[:RECAT_REPORT_SHOW]
+    lines = []
+    for it, old in shown:
+        what = (f"«{old}» → «{it['category']}»" if it["category"] != old
+                else f"остался в «{old}», описание новое")
+        lines.append(f"• #{it['id']} {_fmt_short(strip_markdown(it.get('summary') or '—'), 70)}\n   {what}")
+    rest = done - len(shown)
+    if lines and rest > 0:
+        lines.append(f"…и ещё {rest}.")
+    btns = [Button.inline(f"👀 #{it['id']}", data=f"view:{it['id']}") for it, _old in shown]
+    return "\n".join(lines), [btns[i:i + 4] for i in range(0, len(btns), 4)]
 
 
 async def _recat_finish(uid: int, job: dict) -> None:
@@ -9445,19 +10057,21 @@ async def _recat_finish(uid: int, job: dict) -> None:
         head = "⏹ Остановлено" if job.get("stop") else "✅ Готово"
         tail = f"\nНе тронуто: {left}." if left else ""
         text = f"{head}: перераспознано {job.get('done', 0)} из {job.get('total', 0)}{suffix} ({job.get('title') or ''}){tail}"
-    btns = None
+    detail, btns = _recat_report(job.get("log") or [], int(job.get("done") or 0))
+    if detail:
+        text += "\n\n" + detail
     chat_id = job.get("chat_id") or uid
     if nodata:
         _nodata_set(chat_id, nodata)
-        btns = [[Button.inline(f"👀 Показать {len(nodata)} пустых", data="nodata_show")],
+        btns += [[Button.inline(f"👀 Показать {len(nodata)} пустых", data="nodata_show")],
                 [Button.inline("🗑 Убрать их в корзину", data="purge_nodata")]]
     try:
         if not job.get("msg_id"):
             raise LookupError
-        await _MsgProxy(chat_id, job["msg_id"]).edit(text, buttons=btns)
+        await _MsgProxy(chat_id, job["msg_id"]).edit(text, buttons=btns or None, parse_mode=None)
     except Exception:
         try:
-            await client.send_message(chat_id, text, buttons=btns or main_keyboard(), silent=bool(job.get("night")))
+            await client.send_message(chat_id, text, buttons=btns or main_keyboard(), parse_mode=None, silent=True)
         except Exception:
             pass
     logger.info("Массовое перераспознавание (user=%s) завершено: %s", uid, text)
@@ -9493,6 +10107,7 @@ async def _recat_worker(uid: int) -> None:
                 _recat_job_set(job)
                 continue
             item_id = job["ids"][0]
+            old_cat = (db.get_item(item_id) or {}).get("category") or ""
             try:
                 outcome = await _recat_one(item_id)
             except Exception:
@@ -9541,6 +10156,8 @@ async def _recat_worker(uid: int) -> None:
                     _recat_mark_seen(item_id)
                 if outcome == "ok":
                     job["done"] = job.get("done", 0) + 1
+                    if len(job.setdefault("log", [])) < RECAT_LOG_MAX:
+                        job["log"].append([item_id, old_cat])
                 elif outcome == "locked":
                     job["locked"] = job.get("locked", 0) + 1
                 elif outcome == "nodata":
@@ -9933,11 +10550,12 @@ async def health_http() -> None:
                            "unlock": web_unlock, "brief": article_brief_for, "similar": similar_items,
                            "add": web_add, "aistats": _cat.usage_snapshot,
                            "pv_unlock": web_private_unlock, "translate": translate_item,
-                           "note": web_set_note, "remind_text": web_remind_text,
+                           "note": web_set_note, "remind_text": web_remind_text, "ask": web_ask, "coll": web_coll,
+                           "collections": colls_public,
                            "checklist": checklist_for, "check": checklist_toggle, "checklist_send": web_checklist_send,
                            "checklists": _checklists, "bm_import": bookmarks_import, "cleanup": web_cleanup, "cleanup_keep": cleanup_keep_add},
                      bridge=web_bridge, voice=web_voice, image_search=web_image_search,
-                     bookmarks=bookmarks_prepare)
+                     bookmarks=bookmarks_prepare, clip={"check": clip_check, "save": clip_save})
     runner = web.AppRunner(app)
     try:
         await runner.setup()
@@ -10268,6 +10886,82 @@ async def web_add(uid: int, text: str) -> dict:
             "icon": theme_icon(res["category"], "📦")}
 
 
+def clip_key(fresh: bool = False) -> str:
+    """Секрет кнопки «📌 В архив» (только сохранять ссылки — больше ничего). fresh — выдать новый."""
+    key = "" if fresh else (db.get_setting("clip_key", "") or "")
+    if not key:
+        import secrets as _secrets
+        key = _secrets.token_urlsafe(18)
+        db.set_setting("clip_key", key)
+    return key
+
+
+def clip_check(key: str) -> bool:
+    import hmac as _hmac
+    real = db.get_setting("clip_key", "") or ""
+    return bool(real) and _hmac.compare_digest(real, key or "")
+
+
+def clip_link(uid: int, fresh: bool = False) -> str:
+    base = webarchive.public_url()
+    return f"{base}/clip/{int(uid)}.{clip_key(fresh)}/" if base else ""
+
+
+async def clip_save(uid: int, url: str, title: str = "", desc: str = "", sel: str = "") -> dict:
+    """📌 Кнопка в браузере: страница → пост архива (как из расширения). Заголовок берём со страницы,
+    если сайт не отдаёт его боту; выделенный текст — в 📝 заметку."""
+    url = (url or "").strip()[:2000]
+    if not re.match(r"https?://", url):
+        return {"status": "error", "error": "Это не страница сайта — открой обычную страницу и нажми ещё раз"}
+    if client is None or not getattr(client, "is_connected", lambda: False)():
+        return {"status": "error", "error": "Бот сейчас не подключён к Telegram — попробуй через минуту"}
+    try:
+        meta = await linkmeta.fetch_article(url)
+    except Exception:
+        meta = {}
+    it = savelinks.parse_item({"url": url, "title": meta.get("title") or (title or "").strip()[:300],
+                               "description": (meta.get("text") or (desc or "").strip())[:300]})
+    if not it:
+        return {"status": "error", "error": "Ссылка не похожа на адрес страницы"}
+    r = await _save_one_link(uid, it)
+    if r.get("status") == "error":
+        why = {"rate": "Слишком много подряд — подожди пару минут", "tg_send": "Telegram не принял сообщение"}
+        return {"status": "error", "error": why.get(r.get("code"), "Не получилось сохранить")}
+    sel = " ".join((sel or "").split())[:1500]
+    if sel and r.get("id") and not (db.get_item(r["id"]) or {}).get("comment"):
+        web_set_note(r["id"], f"«{sel}»")
+        r["note"] = True
+    if r.get("category"):
+        r.setdefault("icon", theme_icon(r["category"], "📦"))
+    return r
+
+
+async def show_clip_info(event, fresh: bool = False):
+    uid = db.current_user_id() or event.sender_id
+    link = clip_link(uid, fresh)
+    if not link:
+        await event.respond("📌 Не получилось: у сервера не задан адрес (PUBLIC_URL).")
+        return
+    text = ("📌 Кнопка «В архив» для браузера\n\n"
+            "Это закладка-кнопка: открыл любую страницу, нажал «📌 В архив» на панели закладок — и ссылка уже "
+            "в архиве, в нужной папке (папку выберет ИИ). Если выделить кусок текста перед нажатием, он ляжет "
+            "в 📝 заметку к посту.\n\n"
+            "Открой страницу настройки по кнопке ниже — там кнопку можно перетащить на панель закладок "
+            "или скопировать.\n\n"
+            "🔐 Ссылка личная: кто её знает, может только добавлять посты в твой архив (не видеть их). "
+            "Если она попала не туда — «🔄 Новая ссылка», старая кнопка перестанет работать.")
+    if fresh:
+        text = "🔄 Готово: старая кнопка больше не работает — поставь новую.\n\n" + text
+    rows = [[Button.url("📌 Настроить кнопку", link)],
+            [Button.inline("🔄 Новая ссылка", data="clipnew"), Button.inline("◀️ Назад", data="service")]]
+    try:
+        if fresh:
+            raise LookupError
+        await event.edit(text, buttons=rows, parse_mode=None, link_preview=False)
+    except Exception:
+        await event.respond(text, buttons=rows, parse_mode=None, link_preview=False)
+
+
 async def save_links_each(req: dict) -> tuple[int, dict]:
     off = _links_offline()
     if off:
@@ -10489,8 +11183,19 @@ async def handler_api_save_links(request):
     return reply(payload, status)
 
 
+async def _send_service_file(uid: int, make_file, caption: str):
+    """Служебный файл (копия): в закрытый канал-хранилище, чтобы не засорять чат. Канала нет или он
+    не принял — в чат владельцу, лишь бы копия не пропала. Всегда без звука."""
+    if BACKUP_CHANNEL_ID:
+        try:
+            return await client.send_file(BACKUP_CHANNEL_ID, make_file(), caption=caption, force_document=True, silent=True)
+        except Exception as e:
+            logger.warning("Копия не ушла в канал-хранилище (%s) — шлю в чат", e)
+    return await client.send_file(uid, make_file(), caption=caption, force_document=True, silent=True)
+
+
 async def handler_api_backup(request):
-    """POST /api/backup: автокопия расширения (gzip) — файлом владельцу в Telegram."""
+    """POST /api/backup: автокопия расширения (gzip) — файлом в канал-хранилище (или владельцу)."""
     from aiohttp import web
 
     cors = {
@@ -10522,11 +11227,10 @@ async def handler_api_backup(request):
         return reply({"error": "Копию только что отправляли", "code": "rate", "retryAfter": wait}, 429)
     extbackup.mark_sent(app=app)
     try:
-        msg = await client.send_file(
+        msg = await _send_service_file(
             _cached_owner(),
-            extbackup.as_file(raw, extbackup.filename(app=app)),
-            caption=extbackup.caption(request.query),
-            force_document=True,
+            lambda: extbackup.as_file(raw, extbackup.filename(app=app)),
+            extbackup.caption(request.query),
         )
     except Exception:
         logger.warning("backup: не отправилось в Telegram", exc_info=True)
@@ -11037,8 +11741,8 @@ async def send_month_digest(user_id: int) -> bool:
 
 
 async def send_weekly_file(user_id: int) -> bool:
-    """Файл с полной копией архива — владельцу в чат, без звука. Отдельно от GitHub и канала:
-    даже если пропадёт всё остальное, этот файл у тебя в Telegram."""
+    """Файл с полной копией архива — в канал-хранилище (или в чат, если канала нет), без звука.
+    Отдельно от GitHub: даже если пропадёт всё остальное, этот файл у тебя в Telegram."""
     if user_id in _backup_blocked or db.count_all_items() == 0:
         return False   # архив не восстановился после старта — не шлём пустышку
     dump = db.export_json()
@@ -11046,9 +11750,9 @@ async def send_weekly_file(user_id: int) -> bool:
     raw = _gzip_export(dump)
     del dump
     fname = f"Архив_{datetime.utcnow() + timedelta(hours=3):%Y-%m-%d}.json.gz"
-    await client.send_file(
-        user_id, file=_named_file(raw, fname), silent=True, buttons=[[Button.inline("◀️ Сервис", data="service")]],
-        caption=(f"💾 Копия архива на {datetime.utcnow() + timedelta(hours=3):%d.%m}: {n_items} постов, "
+    await _send_service_file(
+        user_id, lambda: _named_file(raw, fname),
+        (f"💾 Копия архива на {datetime.utcnow() + timedelta(hours=3):%d.%m}: {n_items} постов, "
                  f"{n_cats} папок.\n\nЕсли архив когда-нибудь пропадёт — просто перешли этот файл мне, "
                  "и я всё верну. Отключить: ⚙️ Настройки → Дополнительно."))
     logger.info("Еженедельный файл архива отправлен (user=%s, items=%s, %s КБ)", user_id, n_items, len(raw) // 1024)
@@ -11687,6 +12391,8 @@ async def scheduler_loop():
             try:
                 prev = db.current_user_id()
                 db.set_current_user(uid)
+                if uid not in _backup_blocked:
+                    apply_quiet_defaults()
                 _refresh_icon_overrides()
                 if now.weekday() == 6 and now.hour == 5:
                     week = f"{now.isocalendar()[0]:04d}-{now.isocalendar()[1]:02d}"
@@ -11816,6 +12522,7 @@ def main():
     client.add_event_handler(_safe_handler(on_callback), events.CallbackQuery())
     client.add_event_handler(_safe_handler(on_inline), events.InlineQuery())
     client.sequential_updates = False
+    _install_quiet(client)
 
     _health_started = False
 
@@ -11905,6 +12612,7 @@ def main():
                                     "🆘 Архив пуст (судя по всему, после перезапуска файлы БД не сохранились).\n\n"
                                     "Чтобы восстановить историю: перешли мне сюда последний файл "
                                     "«tg_saver_export.json.gz» из этого чата — я импортирую его автоматически.",
+                                    silent=False,
                                 )
                             elif restored_gh:
                                 await client.send_message(
@@ -11938,6 +12646,8 @@ def main():
                             )
                     except Exception:
                         pass
+                    if owner not in _backup_blocked and db.count_all_items():
+                        apply_quiet_defaults()
                     if db.get_setting("auto_heal_broken", "0") == "1":
                         moved = await _heal_broken_origins(owner)
                         if moved:

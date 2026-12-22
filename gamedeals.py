@@ -67,9 +67,10 @@ def _connector():
         return None
 
 
-async def fetch_prices(appids: list[int], cc: str = "ru", pause: float = 1.2) -> dict[int, dict]:
+async def fetch_prices(appids: list[int], cc: str = "ru", pause: float = 1.2,
+                       out: dict | None = None) -> dict[int, dict]:
     """{appid: parse_app(...)}; по одному запросу на игру (Steam не отдаёт пачкой basic+цену). Не бросает."""
-    out: dict[int, dict] = {}
+    out = {} if out is None else out
     try:
         async with aiohttp.ClientSession(connector=_connector(), timeout=aiohttp.ClientTimeout(total=20)) as s:
             for i, appid in enumerate(appids):

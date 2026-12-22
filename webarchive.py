@@ -110,6 +110,8 @@ def in_scope(category: str, group: str, scope: dict | None) -> bool:
     """Пост из этой папки? scope = {"kind": "folder"|"cat", "val": путь/имя} или None (весь архив)."""
     if not scope:
         return True
+    if scope["kind"] == "coll":      # подборка: отбор по номерам постов — в archive_data / share_thumb
+        return True
     if scope["kind"] == "cat":
         return category == scope["val"]
     path = scope["val"]
@@ -128,6 +130,7 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
     if scope:
         groups = {c: g for c, g in groups.items() if in_scope(c, g, scope)}
     items = []
+    coll_ids = set(scope.get("ids") or []) if scope and scope.get("kind") == "coll" else None
     priv_cats = db.private_categories() if hide_priv else set()
     arts = db.articles_brief()
     favs = set(db.favorites()) if not scope else set()
@@ -139,6 +142,8 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
             cls = {}
     for r in db.items_for_smart_search():
         if scope and r["category"] not in groups:
+            continue
+        if coll_ids is not None and r["id"] not in coll_ids:
             continue
         if r["category"] in priv_cats:
             continue
@@ -160,6 +165,12 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
     folders = db.get_folder_paths()
     if hide_priv:
         folders = [f for f in folders if not db.in_private(f, "", priv_paths)]
+    if coll_ids is not None:   # гостю подборки — только папки её постов
+        used = {i["c"] for i in items}
+        groups = {c: g for c, g in groups.items() if c in used}
+        if items:
+            order = {iid: k for k, iid in enumerate(scope.get("ids") or [])}
+            items.sort(key=lambda i: order.get(i["id"], 1 << 30))
     if scope:
         folders = [f for f in folders if scope["kind"] == "folder" and in_scope("", f, scope)]
         items = [dict(i, v="", ch="", nw=False, ar="") for i in items]   # гостю — без «что увидел ИИ», каналов, статей
@@ -169,8 +180,16 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
         icons = {k: v for k, v in (icons or {}).items() if k in names}
     pv = {} if scope else {"has": bool(priv_paths), "open": bool(priv_paths) and not hide_priv,
                            "paths": priv_paths if not hide_priv else []}
+    cols = {}
+    if not scope and _EDIT.get("collections"):
+        try:
+            cols = _EDIT["collections"]()
+        except Exception:
+            cols = {}
     return {"items": items, "groups": groups, "icons": icons, "bot": bot_username, "folders": folders, "pv": pv,
-            "title": (scope["val"].rpartition("/")[2] if scope else "")}
+            "cols": cols, "sk": (scope or {}).get("kind", ""),
+            "title": (scope.get("name") or scope["val"] if scope.get("kind") == "coll"
+                      else scope["val"].rpartition("/")[2]) if scope else ""}
 
 
 async def thumb_bytes(client, uid: int, item_id: int, big: bool = False) -> bytes | None:
@@ -438,7 +457,7 @@ class _HideTokens(logging.Filter):
     def filter(self, record):
         try:
             msg = record.getMessage()
-            return "/a/" not in msg and "/s/" not in msg
+            return "/a/" not in msg and "/s/" not in msg and "/clip/" not in msg
         except Exception:
             return True
 
@@ -450,7 +469,7 @@ def share_link(uid: int, sid: str) -> str:
 
 def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_username, send_item=None, bridge=None,
           voice=None, get_dead=None, get_mirror=None, image_search=None, bookmarks=None,
-          get_unseen=None, mark_seen=None, get_share=None, edit=None):
+          get_unseen=None, mark_seen=None, get_share=None, edit=None, clip=None):
     from aiohttp import web
 
     global _GET_MIRROR
@@ -597,6 +616,9 @@ def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_us
         groups = {c["category"]: (c["group"] or "").strip("/") for c in db.get_categories()}
         if not item or not in_scope(item["category"], groups.get(item["category"], ""), scope):
             raise web.HTTPNotFound()   # только посты этой папки
+        if scope.get("kind") == "coll" and (item_id not in (scope.get("ids") or [])
+                                            or db.in_private(groups.get(item["category"], ""), item["category"])):
+            raise web.HTTPNotFound()   # подборка: только её посты и никогда — личные
         if item.get("content_type") not in ("photo", "video", "animation", "video_note", "document", "audio"):
             raise web.HTTPNotFound()
         img = await thumb_bytes(get_client(), uid, item_id, big=request.query.get("big") == "1")
@@ -604,6 +626,47 @@ def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_us
             raise web.HTTPNotFound()
         return web.Response(body=img, content_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
+    def _clip_uid(request):
+        """/clip/<uid>.<секрет>/ — кнопка «📌 В архив»: умеет только сохранять ссылку."""
+        try:
+            uid_s, key = request.match_info.get("token", "").split(".", 1)
+            uid = int(uid_s)
+        except ValueError:
+            raise web.HTTPNotFound(text="Ссылка неверна или заменена новой")
+        if not clip or uid not in db.all_users():
+            raise web.HTTPNotFound(text="Ссылка неверна или заменена новой")
+        activate_user(uid)
+        if not clip["check"](key):
+            raise web.HTTPNotFound(text="Кнопка устарела: в боте выдали новую ссылку. Открой «🛠 Сервис → 📌 Кнопка для браузера»")
+        return uid
+
+    async def clip_page(request):
+        _clip_uid(request)
+        if not request.path.endswith("/"):
+            raise web.HTTPFound(request.path + "/" + (("?" + request.query_string) if request.query_string else ""))
+        return web.Response(text=CLIP_HTML, content_type="text/html", charset="utf-8",
+                            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                                     "X-Robots-Tag": "noindex"})
+
+    async def clip_save_api(request):
+        uid = _clip_uid(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        g = lambda k, n: str(body.get(k) or "")[:n]  # noqa: E731
+        return web.json_response(await clip["save"](uid, g("u", 2000), g("t", 300), g("d", 500), g("s", 1500)))
+
+    async def sw_js(request):
+        return web.Response(text=SW_JS, content_type="application/javascript", charset="utf-8",
+                            headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/a/"})
+
+    app.router.add_get("/a/sw.js", sw_js)
+    app.router.add_get("/clip/{token}", clip_page)
+    app.router.add_get("/clip/{token}/", clip_page)
+    app.router.add_post("/clip/{token}/save", clip_save_api)
     app.router.add_get("/s/{token}", share_page)
     app.router.add_get("/s/{token}/", share_page)
     app.router.add_get("/s/{token}/data.json", share_data)
@@ -675,6 +738,12 @@ def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_us
             return web.json_response({"cl": edit["check"](ids[0], idx, bool(body.get("on")))})
         if op == "checklist_send" and ids and edit.get("checklist_send"):
             return web.json_response({"ok": bool(edit["checklist_send"](uid, ids[0]))})
+        if op == "weblink":
+            return web.json_response({"link": archive_link(uid)})
+        if op == "coll" and edit.get("coll"):
+            return web.json_response(edit["coll"](uid, body))
+        if op == "ask" and edit.get("ask"):
+            return web.json_response(await edit["ask"](uid, str(body.get("text") or "")[:300]))
         if op == "remind_text" and ids and edit.get("remind_text"):
             return web.json_response(await edit["remind_text"](uid, ids[0], str(body.get("text") or "")[:300]))
         if op == "remind" and ids:
@@ -758,6 +827,109 @@ def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_us
     app.router.add_get("/a/{token}/thumb/{id}.jpg", thumb)
     app.router.add_get("/a/{token}/search", search)
     app.router.add_get("/a/{token}/article/{id}", article)
+
+
+# 📴 Архив без интернета: service worker для браузерной версии (/a/<token>/). Ключи кэша — без токена,
+# поэтому копия открывается и по новой ссылке. Личное (data.json?pv=…) на устройство не пишем.
+SW_JS = r"""const C="arch-offline-v1";
+self.addEventListener("install",e=>self.skipWaiting());
+self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));
+const key=u=>{const x=new URL(u);let k=x.origin+x.pathname.replace(/^\/a\/[^/]+\//,"/a/_/");
+  if(x.searchParams.get("big"))k+="?big=1";return k};
+self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);
+  if(u.origin!==location.origin||!/^\/a\/[^/]+\//.test(u.pathname))return;
+  const p=u.pathname.replace(/^\/a\/[^/]+\//,"");
+  if(/^thumb\//.test(p))e.respondWith(cacheFirst(r));
+  else if(p===""||/^article\//.test(p)||(p==="data.json"&&!u.searchParams.get("pv")))e.respondWith(netFirst(r));
+});
+async function cacheFirst(r){const c=await caches.open(C),k=key(r.url),hit=await c.match(k);if(hit)return hit;
+  const res=await fetch(r);if(res.ok)c.put(k,res.clone());return res}
+async function netFirst(r){const c=await caches.open(C),k=key(r.url);
+  try{const res=await fetch(r);if(res.ok)c.put(k,res.clone());return res}
+  catch(e){const hit=await c.match(k);if(hit)return hit;throw e}}
+"""
+
+
+CLIP_HTML = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>📌 В архив</title>
+<style>
+:root{--bg:#f4f6f9;--panel:#fff;--ink:#151a21;--muted:#5d6b7a;--line:#dfe4ea;--accent:#2a7ae2;--accent-ink:#fff;--chip:#e8eef6;--ok:#1f9d55}
+@media (prefers-color-scheme: dark){:root{--bg:#0e1621;--panel:#17212b;--ink:#e9eef3;--muted:#8fa3b8;--line:#26364a;
+  --accent:#4f9ef0;--accent-ink:#06121f;--chip:#22324a;--ok:#4cc38a}}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--ink);
+  font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:760px;margin:0 auto;padding:24px 16px 40px}
+h1{font-size:26px;margin:0 0 8px}h1,.muted,.card h2{text-align:center}.muted{color:var(--muted)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;margin:16px 0}
+.card h2{font-size:19px;margin:0 0 8px}
+.card .bm,.card .btn{display:flex;width:max-content;max-width:100%;margin:10px auto}
+.bm{display:inline-flex;align-items:center;gap:8px;padding:14px 22px;border-radius:14px;background:var(--accent);
+  color:var(--accent-ink);font-size:20px;font-weight:700;text-decoration:none;cursor:grab;margin:6px 0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:12px 18px;border-radius:12px;border:0;
+  background:var(--chip);color:var(--ink);font:inherit;font-weight:600;cursor:pointer}
+.btn.primary{background:var(--accent);color:var(--accent-ink)}
+ol{margin:6px 0 0;padding-left:22px}li{margin:4px 0}
+kbd{background:var(--chip);border-radius:6px;padding:1px 6px;font:inherit;font-size:15px}
+textarea{width:100%;min-height:90px;margin:10px 0;padding:10px;border-radius:12px;border:1px solid var(--line);
+  background:var(--bg);color:var(--ink);font:13px/1.4 ui-monospace,Consolas,monospace}
+.res{font-size:20px;text-align:center;padding:24px 8px}
+.res .big{font-size:56px;line-height:1.1;margin-bottom:8px}
+.res b{display:block;font-size:22px;margin-bottom:6px}
+.acts{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:14px}
+</style></head><body><main id="m"></main>
+<script>
+const $=id=>document.getElementById(id);
+const CLIP=location.origin+location.pathname;
+const P=new URLSearchParams(location.search);
+function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+// данные страницы: из имени окна (кнопка кладёт туда заголовок и выделенный текст) или из адреса
+function pageData(){let d={};try{if((window.name||"").startsWith("tgsave:"))d=JSON.parse(window.name.slice(7))}catch(e){}
+  return {u:P.get("u")||d.u||"",t:d.t||P.get("t")||"",d:d.d||"",s:d.s||""}}
+function bookmarklet(){
+  const code=`(()=>{const u=location.href;if(u.indexOf(${JSON.stringify(CLIP)})===0){alert("📌 Кнопка стоит! Теперь открой любой сайт и нажми «В архив» там.");return}`+
+    `const m=document.querySelector('meta[name="description"],meta[property="og:description"]');`+
+    `const d={u:u,t:document.title.slice(0,300),d:((m&&m.content)||"").slice(0,500),s:String(getSelection()||"").slice(0,1500)};`+
+    `const a=${JSON.stringify(CLIP)}+"?u="+encodeURIComponent(u.slice(0,1800));`+
+    `const w=window.open(a,"tgsave:"+JSON.stringify(d),"popup,width=480,height=420");`+
+    `if(!w)location.href=a+"&back=1&t="+encodeURIComponent(d.t.slice(0,150))})()`;
+  return "javascript:"+encodeURIComponent(code).replace(/%3D/g,"=").replace(/%3A/g,":").replace(/%2C/g,",")}
+async function save(){const d=pageData(),m=$("m");m.textContent="";
+  const box=el("div","res");box.append(el("div","big","⏳"),el("b",null,"Сохраняю в архив…"),el("div","muted",d.t||d.u));m.append(box);
+  let j;try{const r=await fetch(CLIP+"save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)});
+    j=await r.json()}catch(e){j={status:"error",error:"Нет связи с ботом — попробуй ещё раз"}}
+  box.textContent="";
+  if(j.status==="saved"||j.status==="exists"){
+    box.append(el("div","big",j.status==="saved"?"✅":"📚"),
+      el("b",null,j.status==="saved"?"Сохранено в архив":"Это уже есть в архиве"),
+      el("div",null,`${j.icon||"📦"} ${j.category||""}${j.id?" · #"+j.id:""}`));
+    if(j.note)box.append(el("div","muted","📝 Выделенный текст — в заметке к посту"));
+    if(j.status==="saved")box.append(el("div","muted","Пост пришёл и в чат с ботом."));
+    if(window.opener&&!P.get("back"))setTimeout(()=>window.close(),2500)}
+  else{box.append(el("div","big","⚠️"),el("b",null,"Не получилось"),el("div",null,j.error||"Ошибка"))}
+  const acts=el("div","acts");
+  if(P.get("back")&&d.u){const b=el("a","btn primary","↩ Вернуться на страницу");b.href=d.u;acts.append(b)}
+  else{const c=el("button","btn","Закрыть");c.onclick=()=>window.close();acts.append(c)}
+  box.append(acts)}
+function setup(){const m=$("m"),href=bookmarklet();
+  m.append(el("h1",null,"📌 Кнопка «В архив»"),
+    el("p","muted","Закладка-кнопка для браузера: открыл любую страницу, нажал — и ссылка уже в архиве, папку выберет ИИ. Выделенный перед нажатием текст ляжет в заметку к посту."));
+  const c1=el("div","card");c1.append(el("h2",null,"💻 На компьютере"));
+  const ol=el("ol");ol.append(el("li",null,"Включи панель закладок: Ctrl+Shift+B (на Mac — Cmd+Shift+B)."),
+    el("li",null,"Перетащи эту синюю кнопку мышкой на панель закладок:"));c1.append(ol);
+  const a=el("a","bm","📌 В архив");a.href=href;a.onclick=e=>{e.preventDefault();alert("Не нажимай, а перетащи кнопку мышкой на панель закладок 🙂")};
+  c1.append(a,el("p","muted","Готово. Проверь: открой любой сайт и нажми «📌 В архив» на панели."));m.append(c1);
+  const c2=el("div","card");c2.append(el("h2",null,"📱 На телефоне или если перетащить не выходит"));
+  const ol2=el("ol");ol2.append(el("li",null,"Скопируй код кнопкой ниже."),
+    el("li",null,"Добавь в закладки любую страницу, затем измени эту закладку: название — «В архив», а в поле адреса (URL) вставь скопированный код."),
+    el("li",null,"Чтобы сохранить страницу: в Chrome на Android начни набирать «В архив» в адресной строке и нажми на закладку; на компьютере — просто нажми её."));
+  const ta=el("textarea");ta.readOnly=true;ta.value=href;
+  const cp=el("button","btn primary","📋 Скопировать код");cp.onclick=async()=>{try{await navigator.clipboard.writeText(href);cp.textContent="✅ Скопировано"}
+    catch(e){ta.select();document.execCommand("copy");cp.textContent="✅ Скопировано"}};
+  c2.append(ol2,ta,cp);m.append(c2);
+  m.append(el("p","muted","🔐 Эта ссылка личная: по ней можно только добавлять в твой архив, смотреть его — нельзя. Если она попала к кому-то — в боте «🛠 Сервис → 📌 Кнопка для браузера → 🔄 Новая ссылка»."))}
+if(pageData().u)save();else setup();
+</script></body></html>"""
 
 
 PAGE_HTML = r"""<!doctype html>
@@ -873,7 +1045,8 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .dlg .star.on{background:#6b5200;color:#ffd54a}
 .th .favb{position:absolute;right:6px;top:6px;font-size:18px;text-shadow:0 1px 3px #000}
 .dlg .acts{display:flex;gap:10px;padding:12px 18px;border-top:1px solid var(--line);flex-wrap:wrap}
-.dlg .acts a,.dlg .acts button{flex:1;text-align:center;text-decoration:none}
+.dlg .acts a,.dlg .acts button{flex:1 1 0;min-width:0;text-align:center;text-decoration:none}
+@media (max-width: 480px){ .dlg .acts .btn{font-size:16px;padding-left:6px;padding-right:6px;white-space:nowrap} }
 .sheet{display:none}
 .editrow{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:0 18px 12px}
 .editrow .btn{padding:10px 6px;font-size:15px}
@@ -883,6 +1056,12 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .choices{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin:10px 0}
 .picker .list{max-height:55vh;overflow:auto;display:grid;gap:6px;margin-top:10px}
 .picker .node{background:var(--chip)}
+.node.colnew{color:var(--accent);font-weight:600}
+#offbody p{margin:0 0 12px;font-size:17px;text-align:center}#offbody ol{margin:0 0 14px;padding-left:22px;font-size:17px}
+#offbody .btn{width:100%;font-size:18px;padding:13px;margin:4px 0 10px}
+.offbar{height:10px;border-radius:6px;background:var(--chip);overflow:hidden;margin:4px 0 10px}
+.offbar i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.offline-note{background:#b4540a;color:#fff;text-align:center;font-size:15px;padding:6px 12px}
 .selbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + var(--tg-safe-area-inset-bottom,0px));z-index:15;
   display:flex;gap:8px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:16px;
   padding:10px 12px;box-shadow:0 6px 24px rgba(0,0,0,.35);max-width:calc(100% - 24px);flex-wrap:wrap;justify-content:center}
@@ -958,6 +1137,40 @@ html:has(#deck:not([hidden])),html:has(#statp:not([hidden])),html:has(#calp:not(
 .calnav b{font-size:22px}
 .calnav .btn{min-width:64px;font-size:20px;padding:8px 14px}
 .calsum{color:var(--muted);font-size:15px;text-align:center;margin:0 0 14px;white-space:pre-line}
+.askin{width:min(860px,100%)}
+#askp .statbody{display:flex;flex-direction:column}
+#askp .addhint{text-align:center}
+#askt{width:100%;min-height:76px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--card);
+  color:var(--ink);font:inherit;font-size:18px;resize:vertical}
+.askbtns{display:grid;grid-template-columns:auto 1fr;gap:10px;margin:10px 0 12px}
+.askbtns .btn{font-size:18px;padding:12px 16px}
+#askmic.rec{background:#e5484d;color:#fff}
+.askex{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 16px}
+.askex .chip{font-size:16px;text-align:center;justify-content:center;padding:10px 12px;min-height:48px;margin:0;width:100%;white-space:normal}
+@media (max-width: 640px){ .askex{grid-template-columns:1fr} }
+#askout{flex:1;display:flex;flex-direction:column}
+.askwait{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  color:var(--muted);font-size:18px;gap:6px;min-height:200px;padding:20px 0}
+.askwait .big{font-size:56px;line-height:1.1}
+.askwait b{color:var(--ink);font-size:20px}
+.askans{background:var(--chip);border-radius:14px;padding:14px 16px;font-size:18px;line-height:1.55;white-space:pre-wrap;
+  overflow-wrap:anywhere}
+.askans .cite{display:inline-block;padding:0 8px;margin:0 2px;border:0;border-radius:8px;background:var(--accent);
+  color:var(--accent-ink);font-size:15px;font-weight:600;line-height:1.6;cursor:pointer;vertical-align:1px}
+.askans.center{text-align:center}
+.askh{font-size:17px;margin:18px 0 8px;text-align:center}
+.asksrc{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.asksrc button:last-child:nth-child(odd){grid-column:1/-1}
+.asksrc button{display:flex;gap:12px;align-items:center;text-align:left;background:var(--card);border:1px solid var(--line);
+  border-radius:12px;padding:8px;cursor:pointer;min-width:0}
+.asksrc .ai{width:64px;height:64px;border-radius:10px;flex:none;display:grid;place-items:center;background:var(--thumb);
+  font-size:28px;overflow:hidden}
+.asksrc .ai img{width:100%;height:100%;object-fit:cover}
+.asksrc .at{min-width:0;display:flex;flex-direction:column;gap:2px}
+.asksrc .at b{font-size:16px;font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.asksrc .at span{font-size:14px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.askall{width:100%;margin-top:12px;font-size:17px;padding:12px}
+@media (max-width: 480px){ .asksrc{grid-template-columns:1fr} .askans{font-size:17px} }
 .calh{font-weight:600;font-size:17px;margin:22px 0 10px}
 .calms{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
 .calm{position:relative;isolation:isolate;overflow:hidden;border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--ink);
@@ -1116,6 +1329,12 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
   .sheet .close{position:sticky;top:0;width:100%;margin-bottom:8px}
   dialog{width:100%;max-width:none;height:100%;max-height:none;margin:0;border-radius:0}
   .dlg{max-height:100%;height:100%}
+  .dlg>.body{flex:1 1 auto;min-height:0;overflow:auto}   /* кнопки окна — внизу экрана, без пустоты под ними */
+  #offd .body{display:flex;flex-direction:column;justify-content:center}
+  #offd h2{text-align:center}
+  dialog.picker{height:fit-content;max-height:85vh;margin:auto 0 0;border-radius:18px 18px 0 0}   /* выбор — шторка снизу по размеру */
+  dialog.picker .dlg{height:auto;max-height:85vh}
+  .picker .list{max-height:60vh}
   .dlg .img img{max-height:55vh}
   .dlg .acts{padding-bottom:calc(12px + var(--tg-safe-area-inset-bottom,0px))}
 }
@@ -1184,7 +1403,8 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
     <button class="btn" id="erem">⏰ Напомнить</button><button class="btn" id="etrash">🗑 В корзину</button>
     <button class="btn" id="eunlock" hidden>🔓 Снять замок</button>
     <button class="btn" id="enote">📝 Заметка</button><button class="btn" id="esimi">🖼 Похожие</button>
-    <button class="btn" id="eck">☑️ Список</button><button class="btn" id="eall">⋯ Все действия</button>
+    <button class="btn" id="eck">☑️ Список</button><button class="btn" id="ecol">🧩 В подборку</button>
+    <button class="btn" id="eall">⋯ Все действия</button>
   </div>
 </div></dialog>
 <dialog id="pick" class="picker"><div class="dlg"><div class="body">
@@ -1218,6 +1438,22 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
   <div class="bothead"><b>📅 Календарь</b><button class="btn" id="calx" title="Закрыть">✕</button></div>
   <div class="statbody" id="calbody"></div>
 </div></div>
+<div class="statp" id="askp" hidden><div class="statin askin">
+  <div class="bothead"><b>❓ Спросить архив</b><button class="btn" id="askx" title="Закрыть">✕</button></div>
+  <div class="statbody">
+    <p class="addhint">Задай вопрос своими словами — ИИ найдёт посты по смыслу и ответит по ним, со ссылками.</p>
+    <textarea id="askt" rows="2" maxlength="300" placeholder="Например: какой рецепт пасты я сохранял?"></textarea>
+    <div class="askbtns"><button class="btn" id="askmic" type="button" title="Сказать голосом">🎙️</button>
+      <button class="btn primary" id="askgo" type="button">❓ Спросить</button></div>
+    <div class="askex" id="askex"></div>
+    <div id="askout"></div>
+  </div>
+</div></div>
+<dialog id="offd"><div class="dlg"><div class="body">
+  <h2>📴 Архив без интернета</h2>
+  <div id="offbody"></div></div>
+  <div class="acts"><button class="btn" id="offx">Закрыть</button></div>
+</div></dialog>
 <div class="ctip" id="ctip" hidden></div>
 <dialog id="pvd"><div class="dlg"><div class="body">
   <h2>🔐 Личные папки</h2><p class="addhint">Введи код, который задавал в боте. Личное будет видно 30 минут.</p>
@@ -1249,7 +1485,8 @@ html:has(#botp:not([hidden])){overflow:hidden}   /* под меню архив �
     <button class="btn primary" type="submit">➤</button></form>
 </div></div>
 <div class="selbar" id="selbar" hidden><b id="selcount">Выбрано: 0</b>
-  <button class="btn primary" id="selmove">📂 Перенести</button><button class="btn" id="seltrash">🗑 В корзину</button>
+  <button class="btn primary" id="selmove">📂 Перенести</button><button class="btn" id="selcol">🧩 В подборку</button>
+  <button class="btn" id="seltrash">🗑 В корзину</button>
   <button class="btn" id="selexit">✖ Готово</button></div>
 <script>
 const APP_MODE=false;
@@ -1296,6 +1533,12 @@ function renderTree(box){
   const nf=D.items.filter(i=>i.fv).length;
   if(nf){const fb=el("button","node"+(sel.kind==="fav"?" on":""));fb.append("⭐ Избранное",el("span","n",nf));
     fb.onclick=()=>pick("fav","");box.append(fb)}
+  const cl=Object.entries(D.cols||{});
+  if(CAN_EDIT&&!SHARE_MODE){box.append(el("div","sidehead","🧩 Подборки"));
+    cl.forEach(([cid,c])=>{const b=el("button","node"+(sel.kind==="col"&&sel.val===cid?" on":""));
+      b.append(`🧩 ${c.n}`,el("span","n",c.ids.length));b.onclick=()=>pick("col",cid);box.append(b)});
+    const nb=el("button","node colnew",cl.length?"➕ Новая подборка":"➕ Новая подборка — свой список поверх папок");
+    nb.onclick=()=>{$("sheet").classList.remove("open");colNew()};box.append(nb)}
   if(nd){const db_=el("button","node"+(sel.kind==="dead"?" on":""));db_.append(fx("🪦 Умершие ссылки"),el("span","n",nd));
     db_.onclick=()=>pick("dead","");box.append(db_)}
   // 🏷 Темы: игры, тайтлы, бренды — по всем папкам сразу
@@ -1323,6 +1566,7 @@ function pick(kind,val){sel={kind,val};$("sheet").classList.remove("open");apply
 function inSel(i){
   if(sel.kind==="new")return i.nw;
   if(sel.kind==="fav")return i.fv;
+  if(sel.kind==="col")return ((D.cols||{})[sel.val]||{ids:[]}).ids.includes(i.id);
   if(sel.kind==="dead")return !!i.dd;
   if(sel.kind==="topic")return (i.tp||[]).includes(sel.val);
   if(sel.kind==="cat")return i.c===sel.val;
@@ -1334,12 +1578,15 @@ function apply(){
   const kinds=type?GROUP[type]:null;
   let arr=D.items.filter(i=>inSel(i)&&(!kinds||kinds.includes(i.t))&&fPass(i));
   if(F.sort==="old"&&!smartIds)arr=arr.slice().reverse();
+  if(sel.kind==="col"&&!smartIds&&D.cols&&D.cols[sel.val]){const pos=new Map(D.cols[sel.val].ids.map((id,k)=>[id,k]));
+    arr=arr.slice().sort((a,b)=>(pos.get(a.id)??1e9)-(pos.get(b.id)??1e9));if(F.sort==="old")arr.reverse()}
   if(smartIds){const pos=new Map(smartIds.map((id,k)=>[id,k]));arr=arr.filter(i=>pos.has(i.id)).sort((a,b)=>pos.get(a.id)-pos.get(b.id))}
   else if(words.length){arr=arr.filter(i=>{const h=norm(`${i.s} ${i.x} ${i.v} ${i.c} ${i.ch} ${i.tg} ${(i.tp||[]).join(" ")} ${i.cm||""}`);return words.every(w=>h.includes(w))})}
   list=arr;shown=0;$("grid").textContent="";
-  $("crumb").textContent=(fCount()?"🎚 ":"")+fx(sel.kind==="topic"?"🏷 "+sel.val:sel.kind==="new"?"🆕 Ещё не смотрел":sel.kind==="fav"?"⭐ Избранное":sel.kind==="dead"?"🪦 Умершие ссылки":sel.kind==="all"?"Все посты":(sel.kind==="folder"?"📁 "+sel.val:icon(sel.val,"📦")+" "+sel.val))+` · ${arr.length}`;
+  $("crumb").textContent=(fCount()?"🎚 ":"")+fx(sel.kind==="topic"?"🏷 "+sel.val:sel.kind==="new"?"🆕 Ещё не смотрел":sel.kind==="fav"?"⭐ Избранное":sel.kind==="col"?"🧩 "+(((D.cols||{})[sel.val]||{}).n||"Подборка"):sel.kind==="dead"?"🪦 Умершие ссылки":sel.kind==="all"?"Все посты":(sel.kind==="folder"?"📁 "+sel.val:icon(sel.val,"📦")+" "+sel.val))+` · ${arr.length}`;
   $("empty").hidden=arr.length>0;
-  $("foldbtn").hidden=!CAN_EDIT||!(sel.kind==="folder"||sel.kind==="cat");
+  $("foldbtn").hidden=!CAN_EDIT||!(sel.kind==="folder"||sel.kind==="cat"||sel.kind==="col");
+  $("foldbtn").textContent=fx(sel.kind==="col"?"⋯ Подборка":"⋯ Папка");
   $("deckbtn").hidden=!CAN_EDIT||!arr.length;
   renderTree($("side"));renderTree($("sheettree"));more();
 }
@@ -1452,10 +1699,31 @@ async function undoMove(before){   // вернуть посты в прежни�
   rerender()}
 async function undoTrash(ids){for(const id of ids)await api("restore",{ids:[id]});await reloadData()}
 function setCount(){$("count").textContent=`${D.items.length} постов`}
-async function api(op,body){const r=await fetch(BASE+"edit/"+op,{method:"POST",headers:{"Content-Type":"application/json"},
+// 📴 без сети: ⭐ и 📝 копим и отправляем, когда сеть вернётся; остальное — только онлайн
+const OUTQ="outbox_v1";
+function outbox(){try{return JSON.parse(localStorage.getItem(OUTQ)||"[]")}catch(e){return []}}
+async function flushOut(){const q=outbox();if(!q.length||!navigator.onLine)return;try{localStorage.removeItem(OUTQ)}catch(e){}
+  let n=0;for(const [op,b] of q){try{await api(op,b);n++}catch(e){}}if(n){toast(fx(`✅ Отправил изменения, сделанные без сети: ${n}`));reloadData()}}
+addEventListener("online",()=>{offNote(false);flushOut()});addEventListener("offline",()=>offNote(true));
+function offNote(on){let b=document.querySelector(".offline-note");
+  if(!on){if(b)b.remove();return}
+  if(!b){b=el("div","offline-note");document.body.prepend(b)}
+  let at="";try{at=localStorage.getItem("at_"+cacheKey())||""}catch(e){}
+  b.textContent=fx("📴 Нет интернета — показываю сохранённую копию"+(at?` от ${dateRu(at)}`:"")+". Смотреть и искать можно, ⭐ и 📝 отправлю, когда появится сеть.")}
+async function api(op,body){
+  if(!navigator.onLine){if(op==="fav"||op==="note"){const q=outbox();q.push([op,body]);
+      try{localStorage.setItem(OUTQ,JSON.stringify(q))}catch(e){}toast("📴 Нет интернета — отправлю, когда появится сеть");
+      return op==="fav"?{ok:true,on:body.on}:{ok:true,note:body.text}}
+    throw new Error("нет интернета — это сработает, когда появится сеть")}
+  const r=await fetch(BASE+"edit/"+op,{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify(body)});if(!r.ok)throw new Error(r.status);return r.json()}
 function catLabel(c){const g=(D.groups[c]||"").split("/").filter(Boolean);
   if(g[g.length-1]===c)g.pop();return [...g,c].join(" / ")}
+function editFit(){const row=$("editrow");if(row.hidden)return;
+  const vis=[...row.children].filter(b=>!b.hidden);vis.forEach(b=>b.style.gridColumn="");if(!vis.length)return;
+  const cols=matchMedia("(max-width: 480px)").matches?2:4,r=vis.length%cols;   // как в CSS .editrow
+  if(r)vis[vis.length-1].style.gridColumn=`span ${cols-r+1}`}
+addEventListener("resize",()=>{if($("dlg").open)editFit()});
 function renderEdit(){
   const row=$("editrow");row.hidden=!CAN_EDIT;if(!CAN_EDIT||!cur)return;
   $("etrash").textContent="🗑 В корзину";$("etrash").classList.remove("danger");
@@ -1463,10 +1731,36 @@ function renderEdit(){
   ["emove","eren","etrash"].forEach(id=>$(id).hidden=!!cur.l);$("eunlock").hidden=!cur.l;$("eall").hidden=false;$("esimi").hidden=false;
   $("enote").textContent=fx(cur.cm?"📝 Изменить заметку":"📝 Заметка");
   if(!$("eck").disabled)$("eck").textContent=fx(cur.ck?`☑️ Список ${cur.ck[0]}/${cur.ck[1]}`:"☑️ Список");
+  const nc=Object.values(D.cols||{}).filter(c=>c.ids.includes(cur.id)).length;
+  $("ecol").textContent=fx(nc?`🧩 В подборках: ${nc}`:"🧩 В подборку");
+  editFit()
 }
 function rerender(){const y=scrollY;apply();scrollTo({top:y})}
 let pickAfter=null;
-function openPicker(ids,after){pickAfter=after||null;
+// 🧩 Подборки: тот же выбор, что и папки, но с галочками и созданием новой
+async function colApi(body){const j=await api("coll",body);if(j.error)throw new Error(j.error);D.cols=j.cols||D.cols;cacheDrop();return j}
+function colNew(){openColPick([])}
+function openColPick(ids){pickAfter=null;
+  const draw=()=>{const f=$("pq").value.trim(),fn=norm(f);$("plist").textContent="";
+    const cl=Object.entries(D.cols||{});
+    if(f&&!cl.some(([,c])=>norm(c.n)===fn)){const nb=el("button","node",`➕ Создать подборку «${f}»`);
+      nb.onclick=async()=>{try{const j=await colApi({do:"new",name:f,ids});$("pick").close();
+        if(!ids.length){toast(fx(`🧩 Подборка «${f}» готова — добавляй посты кнопкой «🧩 В подборку»`));pick("col",j.cid);return}
+        toast(fx(`🧩 «${f}»: добавлено ${ids.length}`));renderEdit();rerender()}catch(e){toast("Не вышло: "+e.message)}};$("plist").append(nb)}
+    if(!ids.length){if(!f)$("plist").append(el("p","addhint","Напиши название — например «Подарки маме» или «На отпуск» — и нажми «➕ Создать». Пост остаётся в своей папке и может лежать в нескольких подборках."));return}
+    cl.filter(([,c])=>norm(c.n).includes(fn)).forEach(([cid,c])=>{const all=ids.every(x=>c.ids.includes(x));
+      const b=el("button","node",`${all?"✅":"⬜"} ${c.n}`);b.append(el("span","n",c.ids.length));
+      b.onclick=async()=>{try{await colApi({do:"toggle",cid,ids,on:!all});
+        toast(fx(!all?`🧩 Добавлено в «${c.n}»`:`Убрано из «${c.n}»`));draw();renderEdit();if(!$("dlg").open)rerender()}
+        catch(e){toast("Не вышло: "+e.message)}};$("plist").append(b)});
+    if(!cl.length&&!f)$("plist").append(el("p","addhint","Подборок пока нет. Напиши название выше — например «Подарки маме» — и нажми «➕ Создать»."))};
+  $("ptitle").textContent=fx(!ids.length?"🧩 Новая подборка":ids.length>1?`🧩 ${ids.length} постов — в подборку`:"🧩 В какую подборку?");
+  $("pq").placeholder=ids.length?"Найти или назвать новую подборку":"Название подборки";$("pq").value="";$("pq").oninput=draw;draw();
+  $("pick").onclose=()=>{$("pick").onclose=null;if($("dlg").open)renderEdit();else if(selMode){exitSel(false);rerender()}else rerender()};
+  $("pick").showModal()}
+$("ecol").onclick=()=>{if(cur)openColPick([cur.id])};
+$("selcol").onclick=()=>{if(!picked.size){toast("Отметь посты");return}openColPick([...picked])};
+function openPicker(ids,after){pickAfter=after||null;$("pq").placeholder="Найти папку";
   const cats=[...new Set(D.items.map(i=>i.c))].sort((a,b)=>catLabel(a).localeCompare(catLabel(b),"ru"));
   const draw=()=>{const f=norm($("pq").value);$("plist").textContent="";
     cats.filter(c=>norm(catLabel(c)).includes(f)).forEach(c=>{const b=el("button","node",`📁 ${icon(c,"📦")} ${catLabel(c)}`);
@@ -1491,14 +1785,15 @@ $("dbrief").onclick=async()=>{if(!cur)return;const b=$("dbrief"),x=$("dbriefx");
   finally{b.disabled=false;b.textContent="🧠 Кратко по-русски"}};
 // ── ☰ Меню: все разделы и экраны бота ──
 const SECTIONS=[["cmd","service","🛠️","Сервис"],["cmd","settings","⚙️","Настройки"],["cmd","assistant","🤖","Помощник"],
-  ["app","deck","📥","Новые посты"],["cb","reminders","⏰","Напоминания"],["cmd","trash","🗑️","Корзина"],
+  ["app","ask","❓","Спросить"],["app","deck","📥","Новые посты"],["cb","reminders","⏰","Напоминания"],["cmd","trash","🗑️","Корзина"],
   ["cmd","dups","🔁","Дубли"],["cb","shares","🔗","Мои ссылки"],["cmd","fav","⭐","Избранное"],
   ["cb","tags_section","🔖","Теги"],["cmd","topics","🏷️","Темы"],["cb","svc_order","🗂️","Порядок"],
   ["cb","chrules","📡","Каналы"],["cb","locked_list","🔒","Заблокированные"],["cmd","pending","📬","Вопросы бота"],
   ["cmd","read","📖","Что почитать"],["cmd","deals","🎮","Скидки"],["cmd","anime","📺","Новые серии"],
   ["cmd","releases","⬆️","Программы"],["cmd","month","🗓️","Итоги месяца"],["app","stats","📊","Статистика"],
   ["app","clean","🧹","Уборка"],["app","cal","📅","Календарь"],["app","home","📲","На экран"],
-  ["cmd","limits","🔋","Лимиты ИИ"],["cmd","export","💾","Копия архива"],["cmd","help","❓","Помощь"]];
+  ["app","offline","📴","Без интернета"],["cb","clipinfo","📌","Для браузера"],["cb","colls","🧩","Подборки"],
+  ["cmd","limits","🔋","Лимиты ИИ"],["cmd","export","💾","Копия архива"],["cmd","help","ℹ️","Помощь"]];
 // последняя плитка дотягивается до конца ряда — без «дырки» справа внизу
 function secsFit(){const s=$("secs"),n=s.childElementCount;if(!n)return;const cols=matchMedia("(min-width: 901px)").matches?4:3;
   const r=n%cols;s.lastElementChild.style.gridColumn=r?`span ${cols-r+1}`:""}
@@ -1514,7 +1809,7 @@ function botOpen(page){$("botp").hidden=false;if(TG)TG.BackButton.show();if(!$("
   SECTIONS.forEach(([k,v,ic,l])=>{const b=el("button","tile");b.append(el("span","ic",ic),el("span","lb",l));
     b.onclick=()=>{if(k==="app"){botClose();
         if(v==="deck")openDeck(D.items.filter(i=>i.nw),"📥 Новые посты",true);else if(v==="clean")openClean();
-        else if(v==="cal")openCal();else if(v==="home")addHome();else openStats();return}
+        else if(v==="cal")openCal();else if(v==="home")addHome();else if(v==="ask")openAsk();else if(v==="offline")openOffline();else openStats();return}
       botSection(k==="cmd"?{kind:"cmd",name:v}:{kind:"cb",data:v},ic+" "+l)};$("secs").append(b)});secsFit()}
   botPage(page||"secs")}
 function botClose(){if(rec){rec.ondataavailable=null;rec.onstop=()=>{};try{rec.stop()}catch(e){}
@@ -1524,7 +1819,8 @@ function botClose(){if(rec){rec.ondataavailable=null;rec.onstop=()=>{};try{rec.s
 const cacheKey=()=>"arch_v1_"+(((BASE||location.pathname).match(/\/a\/(-?\d+)\./)||[])[1]||"web");
 function cacheDrop(){try{localStorage.removeItem(cacheKey())}catch(e){}}
 function cacheGet(){try{const c=JSON.parse(localStorage.getItem(cacheKey())||"null");return c&&c.etag&&c.body?c:null}catch(e){return null}}
-function cachePut(etag,body){try{if(etag)localStorage.setItem(cacheKey(),JSON.stringify({etag,body}))}catch(e){cacheDrop()}}
+function cachePut(etag,body){try{if(etag){localStorage.setItem(cacheKey(),JSON.stringify({etag,body}));
+  localStorage.setItem("at_"+cacheKey(),new Date().toISOString().slice(0,16).replace("T"," "))}}catch(e){cacheDrop()}}
 const pvGet=()=>{try{return sessionStorage.getItem("pv_"+cacheKey())||""}catch(e){return ""}};
 const pvSet=t=>{try{t?sessionStorage.setItem("pv_"+cacheKey(),t):sessionStorage.removeItem("pv_"+cacheKey())}catch(e){}};
 async function fetchData(etag){const pv=pvGet();
@@ -1728,6 +2024,33 @@ async function openClean(){toast("🧹 Ищу, что можно убрать…
     document.querySelectorAll(".toast").forEach(x=>x.remove());openDeck(its,"🧹 Уборка архива",false,why)}
   catch(e){toast("Не вышло: "+e.message)}}
 // 📲 Ярлык на главный экран телефона (Telegram 8.0+)
+// 📴 Архив без интернета. Telegram без сети мини-приложение не откроет, поэтому копия живёт в браузере
+async function openOffline(){const b=$("offbody");b.textContent="";$("offd").showModal();
+  if(APP_MODE){
+    b.append(el("p",null,"Telegram без сети мини-приложения не открывает, поэтому архив без интернета живёт в браузере телефона или компьютера."),
+      Object.assign(el("ol"),{}));
+    const ol=b.querySelector("ol");["Нажми «🌐 Открыть в браузере».","В браузере открой «📴 Без интернета» в меню и нажми «⬇️ Сохранить для офлайна».",
+      "Добавь страницу на главный экран: меню браузера ⋮ → «Добавить на главный экран»."].forEach(t=>ol.append(el("li",null,t)));
+    b.append(el("p","addhint","Дальше ярлык откроет архив и без сети: плитка, папки, поиск по словам, тексты статей. Ссылка личная, действует 30 дней — потом возьми новую здесь же."));
+    const go=el("button","btn primary","🌐 Открыть в браузере");b.append(go);
+    go.onclick=async()=>{go.disabled=true;try{const j=await api("weblink",{});if(!j.link)throw new Error("нет адреса");
+      TG.openLink(j.link+"?offline=1")}catch(e){toast("Не вышло: "+e.message)}finally{go.disabled=false}};return}
+  if(!("serviceWorker" in navigator)||!window.caches){b.append(el("p",null,"Этот браузер не умеет хранить сайты для работы без сети. Попробуй Chrome, Safari или Яндекс Браузер."));return}
+  const media=D.items.filter(i=>i.t!=="text"||i.ar||/https?:\/\//.test(i.x||"")),arts=D.items.filter(i=>i.ar);
+  let have=0;try{const c=await caches.open("arch-offline-v1");have=(await c.keys()).filter(r=>r.url.includes("/thumb/")).length}catch(e){}
+  b.append(el("p",null,`Без сети откроется копия архива: ${D.items.length} ${postsWord(D.items.length)}, папки, поиск по словам и заметкам, ⭐ и 📝 (отправлю, когда сеть вернётся).`),
+    el("p","addhint",`Обложек уже сохранено: ${Math.min(have,media.length)} из ${media.length}. Сохрани всё заранее — обложки и тексты статей (${arts.length}) займут примерно ${Math.max(1,Math.round(media.length*25/1024))} МБ.`));
+  const bar=el("div","offbar"),fill=el("i");bar.hidden=true;bar.append(fill);const go=el("button","btn primary","⬇️ Сохранить для офлайна");
+  const st=el("p","addhint","");b.append(go,bar,st,
+    el("p","addhint","Чтобы открывать без сети одним нажатием: меню браузера ⋮ → «Добавить на главный экран». Ссылка личная, действует 30 дней — потом возьми новую в боте: /web."));
+  go.onclick=async()=>{go.disabled=true;bar.hidden=false;
+    try{await navigator.serviceWorker.ready;await fetch(BASE+"data.json",{cache:"no-store"});await fetch(BASE,{cache:"no-store"})}catch(e){}
+    const urls=media.map(i=>`${BASE}thumb/${i.id}.jpg`).concat(arts.map(i=>`${BASE}article/${i.id}`));let done=0,bad=0;
+    const next=async()=>{while(urls.length){const u=urls.shift();try{const r=await fetch(u);if(!r.ok&&r.status!==404)bad++}catch(e){bad++}
+      done++;if(done%5===0||!urls.length){fill.style.width=`${Math.round(done*100/(media.length+arts.length||1))}%`;st.textContent=`Сохранено ${done} из ${media.length+arts.length}`}}};
+    await Promise.all([next(),next(),next(),next()]);
+    st.textContent=bad?`Готово, но ${bad} не скачалось — нажми ещё раз позже.`:"✅ Готово: архив откроется и без интернета.";go.disabled=false}}
+$("offx").onclick=()=>$("offd").close();
 function addHome(){
   const no=()=>toast("📲 Здесь ярлык не добавить: обнови Telegram или открой архив с телефона. В браузере — меню ⋮ → «Добавить на главный экран».");
   if(!(TG&&TG.isVersionAtLeast&&TG.isVersionAtLeast("8.0")&&TG.addToHomeScreen))return no();
@@ -1783,6 +2106,48 @@ function calPick(k,ids){closeCal();const [y,m,d]=k.split("-").map(Number);
   const x=el("button","btn","✖ Показать все");x.onclick=()=>{smartIds=null;n.hidden=true;apply()};n.append(x)}
 $("calx").onclick=closeCal;
 addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("calp").hidden&&!$("dlg").open)closeCal()});
+// ❓ Ответ по архиву
+const ASK_EX=["Какой рецепт пасты я сохранял?","Что советовали про ноутбуки?","Какие игры я хотел купить?"];
+let askBusy=false;
+function openAsk(text,go){$("askp").hidden=false;if(TG)TG.BackButton.show();const t=$("askt");
+  if(text!=null)t.value=text;
+  if(!$("askex").childElementCount)ASK_EX.forEach(x=>{const c=el("button","chip",x);c.type="button";
+    c.onclick=()=>{t.value=x;askGo()};$("askex").append(c)});
+  if(!$("askout").childElementCount)askIdle();
+  if(go&&t.value.trim())askGo();else setTimeout(()=>t.focus(),60)}
+function askWait(big,title,sub){const w=el("div","askwait");w.append(el("div","big",big),el("b",null,title));if(sub)w.append(el("span",null,sub));
+  const o=$("askout");o.textContent="";o.append(w)}
+function askIdle(){askWait("💬","Здесь появится ответ","со ссылками на посты из архива")}
+function closeAsk(){if(nrec)nrec.stop();$("askp").hidden=true;if(TG&&!$("dlg").open&&$("botp").hidden)TG.BackButton.hide()}
+function askItem(id){return D&&D.items.find(x=>x.id===id)}
+function askSrc(it){const b=el("button");b.type="button";const th=el("span","ai",KIND[it.t]||"📦");
+  const im=new Image();im.alt="";im.onload=()=>{th.textContent="";th.append(im)};im.src=`${BASE}thumb/${it.id}.jpg`;
+  const tx=el("span","at");tx.append(el("b",null,it.s||"—"),el("span",null,`#${it.id} · ${catLabel(it.c)} · ${(it.d||"").slice(0,10).split("-").reverse().join(".")}`));
+  b.append(th,tx);b.onclick=()=>openCard(it);return b}
+async function askGo(){const t=$("askt"),qv=t.value.trim();if(!qv){t.focus();return}if(askBusy)return;
+  askBusy=true;const b=$("askgo"),out=$("askout");b.disabled=true;b.textContent="⏳ Ищу ответ…";
+  askWait("⏳","Ищу посты и читаю их…","обычно 10–30 секунд");
+  try{const j=await api("ask",{text:qv});out.textContent="";
+    if(j.error){out.append(el("div","askans",j.error));return}
+    const ans=el("div","askans"+(j.answer?"":" center")),txt=j.answer||j.note||"Не нашёл ответа.",re=/\[#(\d+)\]/g;let last=0,m;
+    while((m=re.exec(txt))){ans.append(document.createTextNode(fx(txt.slice(last,m.index))));const it=askItem(+m[1]);
+      if(it){const c=el("button","cite","#"+it.id);c.type="button";c.title=it.s||"";c.onclick=()=>openCard(it);ans.append(c)}
+      else ans.append(document.createTextNode("#"+m[1]));last=re.lastIndex}
+    ans.append(document.createTextNode(fx(txt.slice(last))));out.append(ans);
+    if(j.answer&&j.note)out.append(el("p","addhint",j.note));
+    const used=j.ids||[],ids=used.concat((j.found||[]).filter(x=>!used.includes(x))),its=ids.map(askItem).filter(Boolean);
+    if(its.length){out.append(el("h3","askh",used.length?"📌 На что опирался ответ":"📌 Посты по теме"));
+      const g=el("div","asksrc");its.slice(0,8).forEach(it=>g.append(askSrc(it)));out.append(g);
+      if(its.length>1){const all=el("button","btn askall",`📚 Показать все ${its.length} в архиве`);
+        all.onclick=()=>{closeAsk();smartIds=its.map(x=>x.id);sel={kind:"all",val:""};q="";$("q").value="";apply();
+          window.scrollTo({top:0});const n=$("note");n.hidden=false;n.textContent=fx(`❓ «${qv}»: ${its.length} ${postsWord(its.length)}`);
+          const x=el("button","btn","✖ Показать все");x.onclick=()=>{smartIds=null;n.hidden=true;apply()};n.append(x)};out.append(all)}}}
+  catch(e){out.textContent="";out.append(el("div","askans","Не получилось: "+e.message))}
+  finally{askBusy=false;b.disabled=false;b.textContent=fx("❓ Спросить")}}
+$("askgo").onclick=askGo;$("askx").onclick=closeAsk;
+$("askmic").onclick=()=>voiceInto($("askmic"),"🎙️",tx=>{$("askt").value=tx;askGo()});
+$("askt").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();askGo()}});
+addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("askp").hidden&&!$("dlg").open)closeAsk()});
 $("statx").onclick=()=>{$("statp").hidden=true;$("ctip").hidden=true;if(TG&&!$("dlg").open&&$("botp").hidden)TG.BackButton.hide()};
 
 // ➕ Добавить: ссылка или заметка
@@ -1820,7 +2185,8 @@ $("addgo").onclick=async()=>{const t=$("addt").value.trim();if(!t){$("addt").foc
   finally{b.disabled=false;b.textContent=fx("💾 Сохранить")}};
 $("eall").onclick=()=>{if(!cur)return;const id=cur.id;closeDlg();botOpen("msgs");botSection({kind:"cb",data:"view:"+id},"Пост #"+id)};
 $("foldbtn").onclick=()=>{botOpen("msgs");
-  botSection({kind:"cb",data:sel.kind==="folder"?"fold|"+sel.val:"cat:"+sel.val},sel.val)};
+  botSection({kind:"cb",data:sel.kind==="folder"?"fold|"+sel.val:sel.kind==="col"?"col:"+sel.val:"cat:"+sel.val},
+    sel.kind==="col"?"🧩 "+(((D.cols||{})[sel.val]||{}).n||""):sel.val)};
 // 📖 Режим чтения: крупный шрифт, тема, оглавление, продолжение с места
 let rd={id:0,timer:null};
 const rprefs=()=>{try{return JSON.parse(localStorage.getItem("reader_prefs")||"{}")}catch(e){return {}}};
@@ -2019,6 +2385,7 @@ let t=null;$("q").addEventListener("input",e=>{q=e.target.value;smartIds=null;$(
 $("sform").onsubmit=e=>{e.preventDefault();apply()};
 $("smart").onclick=async()=>{
   if(!q.trim()){$("q").focus();return}
+  if(CAN_EDIT&&!SHARE_MODE&&/\?\s*$/.test(q)){openAsk(q.trim(),true);return}
   const b=$("smart");b.disabled=true;b.textContent="🤖 Ищу…";
   try{const r=await fetch(BASE+"search?q="+encodeURIComponent(q));const j=await r.json();smartIds=j.ids;
     $("note").hidden=false;$("note").textContent=`🤖 По смыслу: «${q}» — найдено ${j.ids.length}.`+(j.note?" "+j.note:"")+" Измени текст, чтобы искать по словам.";
@@ -2102,12 +2469,15 @@ async function boot(){
     }
     TG.BackButton.onClick(()=>{if($("pick").open)$("pick").close();else if($("dlg").open)closeDlg();else if($("addd").open)$("addd").close();
       else if(!$("reader").hidden)closeReader();else if(!$("deck").hidden)closeDeck();
-      else if(!$("statp").hidden)$("statx").click();else if(!$("calp").hidden)closeCal();else if(!$("botp").hidden)botClose()});
+      else if(!$("statp").hidden)$("statx").click();else if(!$("calp").hidden)closeCal();else if(!$("askp").hidden)closeAsk();else if(!$("botp").hidden)botClose()});
     const r=await fetch("/app/auth",{method:"POST",body:TG.initData});
     if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
     BASE=(await r.json()).base;
     document.querySelector("h1").textContent="📚 Архив";
   }
+  if(!APP_MODE&&!SHARE_MODE&&"serviceWorker" in navigator){
+    navigator.serviceWorker.register("/a/sw.js",{scope:"/a/"}).catch(()=>{})}
+  if(!navigator.onLine)offNote(true);
   if(innerWidth<480)$("q").placeholder="Поиск";   // на телефоне поле узкое — длинная подсказка обрезалась
   const cached=SHARE_MODE||pvGet()?null:cacheGet();
   if(cached){try{D=JSON.parse(cached.body)}catch(e){D=null}}
@@ -2119,10 +2489,11 @@ async function boot(){
   $("count").textContent=`${D.items.length} постов`;
   $("selbtn").hidden=SHARE_MODE;$("menubtn").hidden=SHARE_MODE;$("fab").hidden=SHARE_MODE;
   if(SHARE_MODE){   // гостевая страница одной папки: без ИИ-поиска и кнопок Telegram
-    $("smart").remove();$("imgbtn").remove();document.querySelector("h1").textContent="📁 "+(D.title||"Папка");
+    $("smart").remove();$("imgbtn").remove();document.querySelector("h1").textContent=(D.sk==="coll"?"🧩 ":"📁 ")+(D.title||"Папка");
     document.title=D.title||"Папка";
   }
   apply();
+  if(!SHARE_MODE){flushOut();if(!APP_MODE&&new URLSearchParams(location.search).get("offline"))openOffline()}
 }
 boot().catch(e=>{$("empty").hidden=false;
   $("empty").textContent="Не удалось загрузить архив: "+e.message+(APP_MODE?"":". Ссылка могла устареть — попроси новую у бота: /web")});
