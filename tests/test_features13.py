@@ -356,6 +356,21 @@ class PendingYieldsTests(Base):
         asyncio.run(bot.ask_prompt(Ev(self.cl, "")))
         self.assertEqual(self.send(NewMsg(voice=object()))["ask"], ["вопрос голосом"])
 
+    def test_answer_with_link_preview_is_still_an_answer(self):
+        """У текста со ссылкой Telethon отдаёт картинку превью как msg.photo — это не новый пост."""
+        from telethon.tl import types
+        asyncio.run(bot.ask_prompt(Ev(self.cl, "")))
+        m = NewMsg("что я сохранял про https://example.com?")
+        m.photo, m.media = object(), types.MessageMediaWebPage(webpage=types.WebPageEmpty(id=1))
+        got = self.send(m)
+        self.assertEqual((got["ask"], got["saved"]), (["что я сохранял про https://example.com?"], []))
+        # а настоящее фото без пересылки — по-прежнему новый пост
+        asyncio.run(bot.ask_prompt(Ev(self.cl, "")))
+        m = NewMsg("подпись")
+        m.photo, m.media = object(), types.MessageMediaPhoto()
+        got = self.send(m)
+        self.assertEqual((got["ask"], len(got["saved"])), ([], 1))
+
 
 class ReviewFixTests(AutoApplyTests):
     def test_folder_with_two_subfolders_is_not_dissolved(self):
