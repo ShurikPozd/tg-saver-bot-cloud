@@ -2547,10 +2547,11 @@ def export_json() -> dict:
                 "locked": bool(r[11]),
                 "source_channel": r[12],
                 "file_unique": r[13],
+                **({"comment": r[14]} if r[14] else {}),   # 📝 заметка — только если есть
             }
             for r in conn.execute(
                 """SELECT id, category, content_type, summary, original_text, file_id, file_ids,
-                          media_group_id, telegram_message_id, telegram_chat_id, created_at, locked, source_channel, file_unique
+                          media_group_id, telegram_message_id, telegram_chat_id, created_at, locked, source_channel, file_unique, comment
                    FROM saved_items"""
             ).fetchall()
         ]
@@ -2723,7 +2724,7 @@ def import_json_stream(data: bytes) -> dict:
 
     _IT_FIELDS = (
         "id, category, content_type, summary, original_text, file_id, file_ids, "
-        "media_group_id, telegram_message_id, telegram_chat_id, created_at, locked, source_channel, file_unique"
+        "media_group_id, telegram_message_id, telegram_chat_id, created_at, locked, source_channel, file_unique, comment"
     )
 
     def _insert(conn, cur_item: dict) -> bool:
@@ -2734,7 +2735,7 @@ def import_json_stream(data: bytes) -> dict:
         fi_json = _file_ids_db_value(cur_item.get("file_ids"))
         conn.execute(
             f"INSERT OR REPLACE INTO saved_items ({_IT_FIELDS}) "
-            f"VALUES ({', '.join('?' * 14)})",
+            f"VALUES ({', '.join('?' * 15)})",
             (
                 itid,
                 cur_item.get("category", "Заметки"),
@@ -2750,6 +2751,7 @@ def import_json_stream(data: bytes) -> dict:
                 1 if cur_item.get("locked") else 0,
                 cur_item.get("source_channel"),
                 cur_item.get("file_unique"),
+                cur_item.get("comment") or None,
             ),
         )
         return True
@@ -2963,14 +2965,15 @@ def import_json(data: dict) -> dict:
             )
             counts["tags"] += 1
         it_fields = ("id, category, content_type, summary, original_text, file_id, file_ids, "
-                     "media_group_id, telegram_message_id, telegram_chat_id, created_at, locked, source_channel, file_unique")
+                     "media_group_id, telegram_message_id, telegram_chat_id, created_at, locked, source_channel, file_unique, "
+                     "comment")
         for it in data.get("items", []):
             try:
                 itid = int(it["id"])
             except Exception:
                 continue
             conn.execute(
-                f"INSERT OR REPLACE INTO saved_items ({it_fields}) VALUES ({', '.join('?' * 14)})",
+                f"INSERT OR REPLACE INTO saved_items ({it_fields}) VALUES ({', '.join('?' * 15)})",
                 (
                     itid,
                     it.get("category", "Заметки"),
@@ -2986,6 +2989,7 @@ def import_json(data: dict) -> dict:
                     1 if it.get("locked") else 0,
                     it.get("source_channel"),
                     it.get("file_unique"),
+                    it.get("comment") or None,
                 ),
             )
             counts["items"] += 1
