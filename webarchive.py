@@ -160,7 +160,7 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
         folders = [f for f in folders if not db.in_private(f, "", priv_paths)]
     if coll_ids is not None:   # гостю подборки — только папки её постов
         used = {i["c"] for i in items}
-        groups = {c: g for c, g in groups.items() if c in used}
+        groups = {c: "" for c in groups if c in used}      # где именно лежит пост — гостю не говорим
         if items:
             order = {iid: k for k, iid in enumerate(scope.get("ids") or [])}
             items.sort(key=lambda i: order.get(i["id"], 1 << 30))
@@ -813,10 +813,11 @@ def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_us
 
 # 📴 Архив без интернета: service worker для браузерной версии (/a/<token>/). Ключи кэша — без токена,
 # поэтому копия открывается и по новой ссылке. Личное (data.json?pv=…) на устройство не пишем.
-SW_JS = r"""const C="arch-offline-v1";
+SW_JS = r"""const C="arch-offline-v2";
 self.addEventListener("install",e=>self.skipWaiting());
-self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));
-const key=u=>{const x=new URL(u);let k=x.origin+x.pathname.replace(/^\/a\/[^/]+\//,"/a/_/");
+self.addEventListener("activate",e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k.startsWith("arch-offline-")&&k!==C)
+  .map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
+const key=u=>{const x=new URL(u);let k=x.origin+x.pathname.replace(/^\/a\/([^/.]+)[^/]*\//,"/a/$1/");
   if(x.searchParams.get("big"))k+="?big=1";return k};
 self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);
   if(u.origin!==location.origin||!/^\/a\/[^/]+\//.test(u.pathname))return;
@@ -826,9 +827,13 @@ self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;c
 });
 async function cacheFirst(r){const c=await caches.open(C),k=key(r.url),hit=await c.match(k);if(hit)return hit;
   const res=await fetch(r);if(res.ok)c.put(k,res.clone());return res}
-async function netFirst(r){const c=await caches.open(C),k=key(r.url);
-  try{const res=await fetch(r);if(res.ok)c.put(k,res.clone());return res}
-  catch(e){const hit=await c.match(k);if(hit)return hit;throw e}}
+async function netFirst(r){const c=await caches.open(C),k=key(r.url),hit=await c.match(k);
+  const net=fetch(r).then(res=>{if(res.ok)c.put(k,res.clone());return res});if(!hit)return net;
+  const h=new Headers(hit.headers);h.set("X-Saved-Copy","1");
+  const copy=()=>new Response(hit.body,{status:200,headers:h});let t;
+  const late=new Promise(ok=>{t=setTimeout(()=>ok(null),4000)});
+  try{const res=await Promise.race([net,late]);if(res)return res;net.catch(()=>{});return copy()}
+  catch(e){return copy()}finally{clearTimeout(t)}}
 """
 
 
@@ -867,14 +872,15 @@ const P=new URLSearchParams(location.search);
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 // данные страницы: из имени окна (кнопка кладёт туда заголовок и выделенный текст) или из адреса
 function pageData(){let d={};try{if((window.name||"").startsWith("tgsave:"))d=JSON.parse(window.name.slice(7))}catch(e){}
-  return {u:P.get("u")||d.u||"",t:d.t||P.get("t")||"",d:d.d||"",s:d.s||""}}
+  const u=P.get("u")||"";if(!u||!String(d.u||"").startsWith(u))d={};   // имя окна могло остаться от прошлой страницы
+  return {u:d.u||u,t:d.t||P.get("t")||"",d:d.d||"",s:d.s||""}}
 function bookmarklet(){
   const code=`(()=>{const u=location.href;if(u.indexOf(${JSON.stringify(CLIP)})===0){alert("📌 Кнопка стоит! Теперь открой любой сайт и нажми «В архив» там.");return}`+
     `const m=document.querySelector('meta[name="description"],meta[property="og:description"]');`+
     `const d={u:u,t:document.title.slice(0,300),d:((m&&m.content)||"").slice(0,500),s:String(getSelection()||"").slice(0,1500)};`+
-    `const a=${JSON.stringify(CLIP)}+"?u="+encodeURIComponent(u.slice(0,1800));`+
+    `const a=${JSON.stringify(CLIP)}+"?u="+encodeURIComponent(u.slice(0,1800))+"&t="+encodeURIComponent(document.title.slice(0,150));`+
     `const w=window.open(a,"tgsave:"+JSON.stringify(d),"popup,width=480,height=420");`+
-    `if(!w)location.href=a+"&back=1&t="+encodeURIComponent(d.t.slice(0,150))})()`;
+    `if(!w)location.href=a+"&back=1"})()`;
   return "javascript:"+encodeURIComponent(code).replace(/%3D/g,"=").replace(/%3A/g,":").replace(/%2C/g,",")}
 async function save(){const d=pageData(),m=$("m");m.textContent="";
   const box=el("div","res");box.append(el("div","big","⏳"),el("b",null,"Сохраняю в архив…"),el("div","muted",d.t||d.u));m.append(box);
@@ -1096,7 +1102,7 @@ html:has(#reader:not([hidden])){overflow:hidden}
 .rtocbox button:hover{background:rgba(127,127,127,.15)}
 @media (max-width: 480px){ .rtext{padding:16px 16px 60px} .rbar .btn{padding:8px 10px} }
 .deck,.statp{position:fixed;inset:0;z-index:26;background:var(--bg);display:flex;justify-content:center}
-html:has(#deck:not([hidden])),html:has(#statp:not([hidden])),html:has(#calp:not([hidden])){overflow:hidden}
+html:has(#deck:not([hidden])),html:has(#statp:not([hidden])),html:has(#calp:not([hidden])),html:has(#askp:not([hidden])){overflow:hidden}
 .calin{width:min(760px,100%)}
 .calnav{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 6px}
 .calnav b{font-size:22px}
@@ -1620,7 +1626,7 @@ function renderText(box,md){
     const a=el("a",null,clean(m[1]));a.href=m[2];a.target="_blank";a.rel="noopener";box.append(a);pos=re.lastIndex}
   box.append(clean(md.slice(pos)));
 }
-const anyLayer=()=>$("dlg").open||!$("botp").hidden||!$("reader").hidden||!$("deck").hidden||!$("statp").hidden||!$("calp").hidden||$("addd").open;
+const anyLayer=()=>$("dlg").open||!$("botp").hidden||!$("reader").hidden||!$("deck").hidden||!$("statp").hidden||!$("calp").hidden||!$("askp").hidden||$("addd").open||$("offd").open;
 $("dlg").addEventListener("close",()=>{if(TG&&!anyLayer())TG.BackButton.hide()});
 $("dsend").onclick=async()=>{
   const b=$("dsend");b.disabled=true;b.textContent="📤 Отправляю…";
@@ -1655,10 +1661,16 @@ async function undoMove(before){   // вернуть посты в прежни�
 async function undoTrash(ids){for(const id of ids)await api("restore",{ids:[id]});await reloadData()}
 function setCount(){$("count").textContent=`${D.items.length} постов`}
 // 📴 без сети: ⭐ и 📝 копим и отправляем, когда сеть вернётся; остальное — только онлайн
-const OUTQ="outbox_v1";
-function outbox(){try{return JSON.parse(localStorage.getItem(OUTQ)||"[]")}catch(e){return []}}
-async function flushOut(){const q=outbox();if(!q.length||!navigator.onLine)return;try{localStorage.removeItem(OUTQ)}catch(e){}
-  let n=0;for(const [op,b] of q){try{await api(op,b);n++}catch(e){}}if(n){toast(fx(`✅ Отправил изменения, сделанные без сети: ${n}`));reloadData()}}
+const OUTQ=()=>"outbox_v1_"+uidOf();let outBusy=false;
+function outbox(){try{return JSON.parse(localStorage.getItem(OUTQ())||"[]")}catch(e){return []}}
+function outSave(q){try{q.length?localStorage.setItem(OUTQ(),JSON.stringify(q)):localStorage.removeItem(OUTQ())}catch(e){}}
+// убираем из очереди только то, что сервер подтвердил; при сбое остальное ждёт следующего раза
+async function flushOut(){if(outBusy||!navigator.onLine)return;outBusy=true;let n=0;
+  try{for(let q=outbox();q.length;q=outbox()){const [op,b]=q[0];
+      const r=await fetch(BASE+"edit/"+op,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});
+      if(!r.ok)break;outSave(outbox().slice(1));n++}}
+  catch(e){}finally{outBusy=false}
+  if(n){toast(fx(`✅ Отправил изменения, сделанные без сети: ${n}`));reloadData()}}
 addEventListener("online",()=>{offNote(false);flushOut()});addEventListener("offline",()=>offNote(true));
 function offNote(on){let b=document.querySelector(".offline-note");
   if(!on){if(b)b.remove();return}
@@ -1667,7 +1679,7 @@ function offNote(on){let b=document.querySelector(".offline-note");
   b.textContent=fx("📴 Нет интернета — показываю сохранённую копию"+(at?` от ${dateRu(at)}`:"")+". Смотреть и искать можно, ⭐ и 📝 отправлю, когда появится сеть.")}
 async function api(op,body){
   if(!navigator.onLine){if(op==="fav"||op==="note"){const q=outbox();q.push([op,body]);
-      try{localStorage.setItem(OUTQ,JSON.stringify(q))}catch(e){}toast("📴 Нет интернета — отправлю, когда появится сеть");
+      try{outSave(q)}catch(e){}toast("📴 Нет интернета — отправлю, когда появится сеть");
       return op==="fav"?{ok:true,on:body.on}:{ok:true,note:body.text}}
     throw new Error("нет интернета — это сработает, когда появится сеть")}
   const r=await fetch(BASE+"edit/"+op,{method:"POST",headers:{"Content-Type":"application/json"},
@@ -1775,17 +1787,19 @@ function botClose(){$("secs").textContent="";if(rec){rec.ondataavailable=null;re
     try{rec.stream.getTracks().forEach(x=>x.stop())}catch(e){}rec=null;clearInterval(recT);$("mic").classList.remove("rec");$("mic").textContent=fx("🎙️")}
   $("botp").hidden=true;if(TG&&!$("dlg").open)TG.BackButton.hide();
   if(botDirty){botDirty=false;reloadData()}}
-const cacheKey=()=>"arch_v1_"+(((BASE||location.pathname).match(/\/a\/(-?\d+)\./)||[])[1]||"web");
+const uidOf=()=>((BASE||location.pathname).match(/\/a\/(-?\d+)\./)||[])[1]||"web";
+const cacheKey=()=>"arch_v1_"+uidOf();
 function cacheDrop(){try{localStorage.removeItem(cacheKey())}catch(e){}}
 function cacheGet(){try{const c=JSON.parse(localStorage.getItem(cacheKey())||"null");return c&&c.etag&&c.body?c:null}catch(e){return null}}
-function cachePut(etag,body){try{if(etag){localStorage.setItem(cacheKey(),JSON.stringify({etag,body}));
-  localStorage.setItem("at_"+cacheKey(),new Date().toISOString().slice(0,16).replace("T"," "))}}catch(e){cacheDrop()}}
+function cachePut(etag,body){try{if(etag)localStorage.setItem(cacheKey(),JSON.stringify({etag,body}))}catch(e){cacheDrop()}}
+function cacheAt(){try{localStorage.setItem("at_"+cacheKey(),new Date(Date.now()+3*3600e3).toISOString().slice(0,16).replace("T"," "))}catch(e){}}
 const pvGet=()=>{try{return sessionStorage.getItem("pv_"+cacheKey())||""}catch(e){return ""}};
 const pvSet=t=>{try{t?sessionStorage.setItem("pv_"+cacheKey(),t):sessionStorage.removeItem("pv_"+cacheKey())}catch(e){}};
 async function fetchData(etag){const pv=pvGet();
   if(pv){const r=await fetch(BASE+"data.json?pv="+encodeURIComponent(pv));   // личное — только в память, не на диск
     if(!r.ok)throw new Error(r.status);const d=await r.json();if(!d.pv||!d.pv.open)pvSet("");return d}
   const r=await fetch(BASE+"data.json",etag?{headers:{"If-None-Match":etag}}:{});
+  const saved=r.headers.get("X-Saved-Copy");if(!saved&&(r.ok||r.status===304)){cacheAt();if(navigator.onLine)offNote(false)}else if(saved)offNote(true);
   if(r.status===304)return null;if(!r.ok){if(r.status===403||r.status===404)cacheDrop();
     throw new Error(r.status===404?"ссылку отозвали":r.status===403?"ссылка устарела":r.status)}
   const body=await r.text();cachePut(r.headers.get("ETag"),body);return JSON.parse(body)}
@@ -1983,7 +1997,7 @@ async function openClean(){toast("🧹 Ищу, что можно убрать…
   catch(e){toast("Не вышло: "+e.message)}}
 // 📲 Ярлык на главный экран телефона (Telegram 8.0+)
 // 📴 Архив без интернета. Telegram без сети мини-приложение не откроет, поэтому копия живёт в браузере
-async function openOffline(){const b=$("offbody");b.textContent="";$("offd").showModal();
+async function openOffline(){const b=$("offbody");b.textContent="";$("offd").showModal();if(TG)TG.BackButton.show();
   if(APP_MODE){
     b.append(el("p",null,"Telegram без сети мини-приложения не открывает, поэтому архив без интернета живёт в браузере телефона или компьютера."),
       Object.assign(el("ol"),{}));
@@ -1995,7 +2009,7 @@ async function openOffline(){const b=$("offbody");b.textContent="";$("offd").sho
       TG.openLink(j.link+"?offline=1")}catch(e){toast("Не вышло: "+e.message)}finally{go.disabled=false}};return}
   if(!("serviceWorker" in navigator)||!window.caches){b.append(el("p",null,"Этот браузер не умеет хранить сайты для работы без сети. Попробуй Chrome, Safari или Яндекс Браузер."));return}
   const media=D.items.filter(i=>i.t!=="text"||i.ar||/https?:\/\//.test(i.x||"")),arts=D.items.filter(i=>i.ar);
-  let have=0;try{const c=await caches.open("arch-offline-v1");have=(await c.keys()).filter(r=>r.url.includes("/thumb/")).length}catch(e){}
+  let have=0;try{const c=await caches.open("arch-offline-v2");have=(await c.keys()).filter(r=>r.url.includes("/a/"+uidOf()+"/thumb/")).length}catch(e){}
   b.append(el("p",null,`Без сети откроется копия архива: ${D.items.length} ${postsWord(D.items.length)}, папки, поиск по словам и заметкам, ⭐ и 📝 (отправлю, когда сеть вернётся).`),
     el("p","addhint",`Обложек уже сохранено: ${Math.min(have,media.length)} из ${media.length}. Сохрани всё заранее — обложки и тексты статей (${arts.length}) займут примерно ${Math.max(1,Math.round(media.length*25/1024))} МБ.`));
   const bar=el("div","offbar"),fill=el("i");bar.hidden=true;bar.append(fill);const go=el("button","btn primary","⬇️ Сохранить для офлайна");
@@ -2009,6 +2023,7 @@ async function openOffline(){const b=$("offbody");b.textContent="";$("offd").sho
     await Promise.all([next(),next(),next(),next()]);
     st.textContent=bad?`Готово, но ${bad} не скачалось — нажми ещё раз позже.`:"✅ Готово: архив откроется и без интернета.";go.disabled=false}}
 $("offx").onclick=()=>$("offd").close();
+$("offd").addEventListener("close",()=>{if(TG&&!anyLayer())TG.BackButton.hide()});
 function addHome(){
   const no=()=>toast("📲 Здесь ярлык не добавить: обнови Telegram или открой архив с телефона. В браузере — меню ⋮ → «Добавить на главный экран».");
   if(!(TG&&TG.isVersionAtLeast&&TG.isVersionAtLeast("8.0")&&TG.addToHomeScreen))return no();
@@ -2076,7 +2091,7 @@ function openAsk(text,go){$("askp").hidden=false;if(TG)TG.BackButton.show();cons
 function askWait(big,title,sub){const w=el("div","askwait");w.append(el("div","big",big),el("b",null,title));if(sub)w.append(el("span",null,sub));
   const o=$("askout");o.textContent="";o.append(w)}
 function askIdle(){askWait("💬","Здесь появится ответ","со ссылками на посты из архива")}
-function closeAsk(){if(nrec)nrec.stop();$("askp").hidden=true;if(TG&&!$("dlg").open&&$("botp").hidden)TG.BackButton.hide()}
+function closeAsk(){if(nrec){noteStop();$("askmic").classList.remove("rec");$("askmic").textContent=fx("🎙️")}$("askp").hidden=true;if(TG&&!$("dlg").open&&$("botp").hidden)TG.BackButton.hide()}
 function askItem(id){return D&&D.items.find(x=>x.id===id)}
 function askSrc(it){const b=el("button");b.type="button";const th=el("span","ai",KIND[it.t]||"📦");
   const im=new Image();im.alt="";im.onload=()=>{th.textContent="";th.append(im)};im.src=`${BASE}thumb/${it.id}.jpg`;
@@ -2402,7 +2417,7 @@ async function boot(){
       load().then(v=>{const want=v===null||v===undefined||v===""?desktop:v==="1";
         if(want&&!TG.isFullscreen){try{TG.requestFullscreen()}catch(e){}}});
     }
-    TG.BackButton.onClick(()=>{if($("pick").open)$("pick").close();else if($("dlg").open)closeDlg();else if($("addd").open)$("addd").close();
+    TG.BackButton.onClick(()=>{if($("pick").open)$("pick").close();else if($("offd").open)$("offd").close();else if($("dlg").open)closeDlg();else if($("addd").open)$("addd").close();
       else if(!$("reader").hidden)closeReader();else if(!$("deck").hidden)closeDeck();
       else if(!$("statp").hidden)$("statx").click();else if(!$("calp").hidden)closeCal();else if(!$("askp").hidden)closeAsk();else if(!$("botp").hidden){if(!$("secs").hidden&&$("secs").dataset.more){secsDraw(SECTIONS);botPage("secs")}else botClose()}});
     const r=await fetch("/app/auth",{method:"POST",body:TG.initData});

@@ -427,9 +427,9 @@ def settings_state(chat_id: int | None = None) -> dict:
     return {k: db.get_setting(k, v) for k, v in SETTINGS_DEFAULTS.items()}
 
 
-def _maybe_cleanup() -> None:
+def _maybe_cleanup(own_folders: bool = True) -> None:
     if db.get_setting("cleanup_empty", "1") == "1":
-        db.cleanup_empty(include_manual=True)
+        db.cleanup_empty(include_manual=own_folders)
 
 
 def _activate_user(user_id: int | None) -> int | None:
@@ -2926,6 +2926,11 @@ async def _finish_back(event, act: dict, back_data: str):
         pass
 
 
+# Вопросы, которые уступают новому посту: переслал пост вместо ответа — вопрос снимается, пост сохраняется.
+# Своё голосовое — это ответ на вопрос, а не пост.
+PENDING_YIELDS = ("ask", "coll_new", "coll_rename", "comment", "remind_custom")
+
+
 async def on_new_message(event):
     msg = event.message
     if not msg:
@@ -3087,7 +3092,10 @@ async def on_new_message(event):
         else:
             pending_kind = (entry["act"] or {}).get("kind")
             is_new_post = bool(_msg_media(msg)) or bool(getattr(msg, "fwd_from", None))
-            if pending_kind in ("clarify", "selclarify") and is_new_post:
+            own_voice = (not getattr(msg, "fwd_from", None)
+                         and bool(getattr(msg, "voice", None) or getattr(msg, "video_note", None)))
+            if is_new_post and (pending_kind in ("clarify", "selclarify")
+                                or (pending_kind in PENDING_YIELDS and not own_voice)):
                 popped = pending.pop(msg.chat_id)
                 logger.info("PENDING %s auto-cancelled (new post arrives)", pending_kind)
                 await _delete_pending_prompt(event.client, msg.chat_id, popped)
@@ -3945,7 +3953,7 @@ async def _auto_order_plan() -> tuple[list[str], dict]:
     return lines, plan
 
 
-def _lonely_folders(cats: list[dict], moved_away: set, folders_map: dict) -> list[dict]:
+def _lonely_folders(cats: list[dict], moved_away: set, folders_map: dict, limit: int | None = 8) -> list[dict]:
     """Папки, где после плана останется одна категория и нет подпапок (как «Реклама» → «Продажи»):
     такая папка только добавляет лишний клик."""
     groups = {c["category"]: (c["group"] or "").strip("/") for c in cats if c["category"] not in moved_away}
@@ -3961,7 +3969,7 @@ def _lonely_folders(cats: list[dict], moved_away: set, folders_map: dict) -> lis
             any(f.startswith(path + "/") for f in db.get_folder_paths())
         if len(direct) == 1 and not nested and not any(c["locked"] for c in cats if c["category"] == direct[0]):
             out.append({"path": path, "cat": direct[0]})
-    return out[:8]
+    return out[:limit]
 
 
 def _plan_lines(plan: dict) -> list[str]:
@@ -3996,8 +4004,9 @@ def _plan_lines(plan: dict) -> list[str]:
     return lines
 
 
-def _auto_order_apply(plan: dict) -> list[str]:
-    """Применяет план авто-порядка. Возвращает строки результата."""
+def _auto_order_apply(plan: dict, own_folders: bool = True) -> list[str]:
+    """Применяет план авто-порядка. Возвращает строки результата.
+    own_folders=False — не трогать пустые папки, созданные вручную (когда план применяется сам)."""
     if not plan:
         return ["⚡ Ничего не применено."]
     cats = db.get_categories()
@@ -4039,8 +4048,10 @@ def _auto_order_apply(plan: dict) -> list[str]:
             folded_lines.append(f"• «{name}» → папка «{folder_name}»")
 
     dissolved_lines = []
+    # план считался с учётом слияний, которые могли пропустить или отменить, — смотрим, что в папках сейчас
+    lonely = {x["path"] for x in _lonely_folders(db.get_categories(), set(), {}, limit=None)}
     for i, d in enumerate(plan.get("dissolve", [])):
-        if i in plan.get("skip_dis", set()):
+        if i in plan.get("skip_dis", set()) or d["path"] not in lonely:
             continue
         ok_d, _msg = db.dissolve_folder(d["path"])
         if ok_d:
@@ -4048,7 +4059,7 @@ def _auto_order_apply(plan: dict) -> list[str]:
 
     skipped_m = [f"• {m['src']} → {m['dst']}" for m in plan.get("merges", []) if m["src"] in plan.get("skip_merges", set())]
     skipped_f = [f"• «{folder}»" for folder in plan.get("skip_folders", set())]
-    _maybe_cleanup()
+    _maybe_cleanup(own_folders)
 
     lines = ["⚡ Авто-порядок:"]
     if merged_lines:
@@ -4112,6 +4123,7 @@ def _auto_order_buttons(plan: dict) -> list:
 
 
 AUTO_UNDO_TTL = 7 * 24 * 3600   # отчёт приходит без звука — даём неделю заметить и отменить
+AUTO_UNDO_MAX = 60              # записи маленькие (только изменившееся); это предел на случай потока постов
 
 
 def _undo_diff(before: dict, after: dict) -> tuple[dict, dict]:
@@ -4143,7 +4155,8 @@ def _apply_with_undo(apply, sigs: list[str]) -> tuple[list[str], bool, str]:
     d = _auto_undo_all()
     key = format(int(time.time() * 1000), "x")
     d[key] = {"before": b, "after": a, "t": time.time(), "sigs": sigs}
-    db.set_setting("auto_undo", json.dumps(dict(sorted(d.items())[-3:]), ensure_ascii=False))
+    fresh = {k: v for k, v in d.items() if time.time() - v.get("t", 0) <= AUTO_UNDO_TTL}
+    db.set_setting("auto_undo", json.dumps(dict(sorted(fresh.items())[-AUTO_UNDO_MAX:]), ensure_ascii=False))
     return lines, True, key
 
 
@@ -4215,7 +4228,7 @@ async def _auto_order_notify(client: TelegramClient, chat_id: int, user_id: int)
             logger.info("Авто-порядок (auto): нечего делать — молчим (user=%s)", user_id)
             return
         if db.get_setting("auto_apply", "1") == "1":
-            lines, changed, key = _apply_with_undo(lambda: _auto_order_apply(plan), _plan_sigs(plan))
+            lines, changed, key = _apply_with_undo(lambda: _auto_order_apply(plan, own_folders=False), _plan_sigs(plan))
             if changed:
                 asyncio.create_task(_icons_for_new())
                 await client.send_message(chat_id, "\n".join(lines)[:3800] + AUTO_APPLIED_TAIL,
@@ -7463,7 +7476,10 @@ async def show_similar(event, item_id: int):
     else:
         text = head + ": ничего похожего не нашёл."
     rows.append([Button.inline("◀️ К посту", data=f"card:{item_id}")])
-    await event.respond(text, buttons=rows, parse_mode=None)
+    try:
+        await event.edit(text, buttons=rows, parse_mode=None)
+    except Exception:
+        await event.respond(text, buttons=rows, parse_mode=None)
 
 
 # ---------------------------- 📥 Импорт закладок браузера ----------------------------
@@ -10498,8 +10514,8 @@ def clip_link(uid: int, fresh: bool = False) -> str:
 
 
 async def clip_save(uid: int, url: str, title: str = "", desc: str = "", sel: str = "") -> dict:
-    """📌 Кнопка в браузере: страница → пост архива (как из расширения). Заголовок берём со страницы,
-    если сайт не отдаёт его боту; выделенный текст — в 📝 заметку."""
+    """📌 Кнопка в браузере: страница → пост архива (как из расширения). Заголовок — тот, что видно
+    в браузере (боту сайт мог отдать проверку «Just a moment…»); выделенный текст — в 📝 заметку."""
     url = (url or "").strip()[:2000]
     if not re.match(r"https?://", url):
         return {"status": "error", "error": "Это не страница сайта — открой обычную страницу и нажми ещё раз"}
@@ -10509,8 +10525,8 @@ async def clip_save(uid: int, url: str, title: str = "", desc: str = "", sel: st
         meta = await linkmeta.fetch_article(url)
     except Exception:
         meta = {}
-    it = savelinks.parse_item({"url": url, "title": meta.get("title") or (title or "").strip()[:300],
-                               "description": (meta.get("text") or (desc or "").strip())[:300]})
+    it = savelinks.parse_item({"url": url, "title": (title or "").strip()[:300] or meta.get("title"),
+                               "description": ((desc or "").strip() or meta.get("text") or "")[:300]})
     if not it:
         return {"status": "error", "error": "Ссылка не похожа на адрес страницы"}
     r = await _save_one_link(uid, it)

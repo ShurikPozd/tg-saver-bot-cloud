@@ -193,7 +193,7 @@ class ClipTests(Base):
                 return True
 
         async def meta(url):
-            return {}                                                    # сайт не отдал заголовок боту
+            return {"title": "Just a moment...", "text": ""}             # боту сайт показал проверку
 
         async def one(uid, it):
             saved.update(it)

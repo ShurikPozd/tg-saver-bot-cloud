@@ -3,6 +3,7 @@
 Запуск: python -m unittest discover tests"""
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -15,6 +16,7 @@ os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "smoke.db"))
 import bot  # noqa: E402
 import database as db  # noqa: E402
 import pending  # noqa: E402
+import webarchive  # noqa: E402
 
 UID = 777013
 
@@ -306,6 +308,89 @@ class AutoApplyTests(Base):
         plan = dict(self.plan(), merges=[], subfolders=[p], skip_sub={str(id(p))})
         bot._auto_order_apply(plan)
         self.assertEqual({db.get_item(i)["category"] for i in db.get_item_ids()}, {"Игры"})
+
+
+class NewMsg:
+    """Сообщение пользователя: текст, пересланный пост или своё голосовое."""
+    photo = video = gif = audio = document = video_note = None
+    grouped_id = chat = None
+
+    def __init__(self, text="", fwd=None, voice=None):
+        self.text = self.message = text
+        self.fwd_from, self.voice, self.chat_id, self.id = fwd, voice, UID, 900
+
+
+class PendingYieldsTests(Base):
+    def send(self, msg):
+        ev = Ev(self.cl, "")
+        ev.message = msg
+        got = {"ask": [], "saved": []}
+
+        async def ask(_e, q):
+            got["ask"].append(q)
+
+        async def save(*a, **kw):
+            got["saved"].append(1)
+
+        async def sender():
+            return None
+
+        async def voice(_m):
+            return "вопрос голосом"
+        ev.get_sender = sender
+        with mock.patch.object(bot, "do_ask", ask), mock.patch.object(bot, "_save_single", save), \
+                mock.patch.object(bot, "_voice_to_text", voice), mock.patch.object(bot, "_pack_file", lambda o: "f"), \
+                mock.patch.object(bot, "_media_token", lambda t, o: "u"):
+            asyncio.run(bot.on_new_message(ev))
+        return got
+
+    def test_forwarded_post_is_saved_not_taken_as_answer(self):
+        asyncio.run(bot.ask_prompt(Ev(self.cl, "")))
+        got = self.send(NewMsg("Пост из канала", fwd=object()))
+        self.assertEqual((got["ask"], len(got["saved"])), ([], 1))
+        self.assertIsNone(pending.top(UID))
+
+    def test_text_and_own_voice_are_answers(self):
+        asyncio.run(bot.ask_prompt(Ev(self.cl, "")))
+        self.assertEqual(self.send(NewMsg("что я сохранял?"))["ask"], ["что я сохранял?"])
+        asyncio.run(bot.ask_prompt(Ev(self.cl, "")))
+        self.assertEqual(self.send(NewMsg(voice=object()))["ask"], ["вопрос голосом"])
+
+
+class ReviewFixTests(AutoApplyTests):
+    def test_folder_with_two_subfolders_is_not_dissolved(self):
+        self.post("Коты", "Кот")
+        self.post("Мемы", "Мем")
+        for c in ("Коты", "Мемы"):
+            db.set_category_path(c, "Смешное")
+        # слияние отменяли раньше — из плана выпало, а «убрать Смешное» осталось
+        db.set_setting("auto_rejected", json.dumps(["m:Коты>Мемы"]))
+        plan = dict(self.plan(), dissolve=[{"path": "Смешное", "cat": "Мемы"}])
+        bot._auto_order_apply(bot._plan_drop_rejected(plan), own_folders=False)
+        self.assertIn("Смешное", db.get_folder_paths())
+
+    def test_auto_keeps_my_empty_folder(self):
+        self.post("Коты", "Кот")
+        self.post("Мемы", "Мем")
+        db.create_category("Ремонт", "")
+        self.run_auto()
+        self.assertIsNotNone(db.get_category_row("Ремонт"))
+
+    def test_undo_lives_a_week_even_after_many_runs(self):
+        keys = []
+        for i in range(6):
+            self.post(f"К{i}", "x", 50 + i)
+            keys.append(bot._apply_with_undo(lambda i=i: db.merge_categories(f"К{i}", "Мемы", lock_items=False) or [], [])[2])
+        self.assertEqual(set(keys), set(bot._auto_undo_all()))
+
+    def test_similar_in_same_message_and_shared_collection_hides_paths(self):
+        a = self.post("Анализы", "Анализ крови")
+        db.set_category_path("Анализы", "Здоровье/Врачи")
+        self.assertEqual([x[0] for x in self.press(f"simi:{a}")], ["edit"])
+        cid = bot.coll_create("Другу")
+        bot.coll_toggle(cid, [a], True)
+        bot._shares_set({"s": {"kind": "coll", "val": cid}})
+        self.assertNotIn("Здоровье", json.dumps(webarchive.archive_data({}, "", None, bot.get_share("s")), ensure_ascii=False))
 
 
 if __name__ == "__main__":
