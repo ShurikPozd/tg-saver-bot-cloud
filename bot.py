@@ -7990,7 +7990,7 @@ async def check_watch(uid: int, kind: str, show_all: bool = False, chat_id: int 
     if lines:
         head = title + (":" if show_all else " — новое:")
         if show_all and len(got) < len(targets):
-            head += f"\n(ответили {len(got)} из {len(targets)}, остальные — в другой раз)"
+            head += f"\n(данные есть по {len(got)} из {len(targets)})"
         await client.send_message(chat, head + "\n\n" + "\n".join(lines[:25]), buttons=rows or None,
                                   parse_mode=None, link_preview=False)
     elif show_all:
@@ -10028,7 +10028,7 @@ def _recat_report(log: list, done: int) -> tuple[str, list]:
     if lines and rest > 0:
         lines.append(f"…и ещё {rest}.")
     btns = [Button.inline(f"👀 #{it['id']}", data=f"view:{it['id']}") for it, _old in shown]
-    return "\n".join(lines), [btns[i:i + 4] for i in range(0, len(btns), 4)]
+    return "\n\n".join(lines), [btns[i:i + 4] for i in range(0, len(btns), 4)]
 
 
 async def _recat_finish(uid: int, job: dict) -> None:
