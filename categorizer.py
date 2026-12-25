@@ -18,6 +18,8 @@ from config import (
     CF_ACCOUNT_ID,
     CF_API_TOKEN,
     CF_TEXT_MODEL,
+    CF_QUALITY_MODEL,
+    CF_QUALITY_NEURONS,
     CF_VISION_MODEL,
 )
 
@@ -37,10 +39,17 @@ LLM_LAST_ERROR: str = ""
 # и не выедают всё. После перезапуска считаем ведро полным, а первая же ошибка
 # «Limit 200000, Used 197813» выставляет точный уровень.
 DAY_TOKENS_DEFAULT = 200_000
+# С декабря 2026 у Groq есть и второй потолок: 100 ЗАПРОСОВ в сутки на модель (было 1000).
+# Он кончается раньше токенов, поэтому ведём и его. Точный остаток Groq присылает в
+# заголовках каждого ответа (x-ratelimit-*-requests), пополняется он так же равномерно.
+DAY_REQUESTS_DEFAULT = int(__import__("os").getenv("GROQ_DAY_REQUESTS") or 100)
+REQ_TOKENS = 3000   # средний запрос расширения — чтобы выразить запас запросов в токенах
 _DAY = 24 * 3600
 _bucket: dict[str, tuple[float, float]] = {}   # модель → (уровень, когда замерили)
 _day_limit: dict[str, int] = {}
 _spent: dict[str, list] = {}                   # модель → [токенов, запросов] с запуска
+_req_bucket: dict[str, tuple[float, float]] = {}   # модель → (осталось запросов, когда замерили)
+_req_limit: dict[str, int] = {}
 _synced: dict[str, float] = {}                 # модель → когда Groq сам сообщил уровень
 # Кто тратит: метка задачи (contextvar — у каждой задачи своя). posts — новые посты,
 # bg — фоновое перераспознавание/ночной добор, retry — дораспознавание, ext —
@@ -68,6 +77,40 @@ def day_headroom(model: str, at: float | None = None) -> float:
     return min(cap, lvl + refill_per_sec(model) * ((at or now) - ts))
 
 
+def req_limit(model: str) -> int:
+    return _req_limit.get(model, DAY_REQUESTS_DEFAULT)
+
+
+def req_refill_per_sec(model: str) -> float:
+    return req_limit(model) / _DAY
+
+
+def req_headroom(model: str) -> float:
+    """Сколько запросов к модели осталось на сегодня."""
+    import time as _t
+
+    now = _t.time()
+    cap = req_limit(model)
+    lvl, ts = _req_bucket.get(model, (cap, now))
+    return min(cap, lvl + req_refill_per_sec(model) * (now - ts))
+
+
+def _note_request(model: str, headers) -> None:
+    """После ответа Groq: точный остаток запросов из заголовков, без них — минус один."""
+    import time as _t
+
+    try:
+        limit = int(headers.get("x-ratelimit-limit-requests") or 0)
+        left = int(headers.get("x-ratelimit-remaining-requests") or 0)
+    except (TypeError, ValueError):
+        limit = left = 0
+    if limit > 0:
+        _req_limit[model] = limit
+        _req_bucket[model] = (float(left), _t.time())
+    else:
+        _req_bucket[model] = (max(0.0, req_headroom(model) - 1), _t.time())
+
+
 def tokens_used_today(model: str) -> int:
     """Дефицит ведра: сколько не хватает до полного запаса."""
     return int(day_limit(model) - day_headroom(model))
@@ -89,7 +132,14 @@ def _note_usage(model: str, tokens: int) -> None:
 
 
 def _note_limit_error(model: str, err: str) -> None:
-    """Из 429 «tokens per day (TPD): Limit 200000, Used 197813» узнаём точный уровень."""
+    """Из 429 «tokens per day (TPD): Limit 200000, Used 197813» узнаём точный уровень.
+    То же для «requests per day (RPD): Limit 100, Used 100»."""
+    r = re.search(r"per day \(RPD\): Limit (\d+), Used (\d+)", err or "")
+    if r:
+        import time as _t
+
+        _req_limit[model] = int(r.group(1))
+        _req_bucket[model] = (float(max(0, int(r.group(1)) - int(r.group(2)))), _t.time())
     m = re.search(r"per day \(TPD\): Limit (\d+), Used (\d+)", err or "")
     if not m:
         return
@@ -112,6 +162,7 @@ def usage_snapshot() -> dict:
         out[m] = {
             "left": int(day_headroom(m)), "limit": day_limit(m),
             "spent": sp[0], "requests": sp[1], "synced": _synced.get(m),
+            "req_left": int(req_headroom(m)), "req_limit": req_limit(m),
         }
     return out
 
@@ -126,7 +177,9 @@ def ext_limits(main_model: str) -> dict:
         if not m:
             return None
         r = snap.get(m) or {"left": day_headroom(m), "limit": day_limit(m), "synced": None}
-        return {"model": m, "left": int(max(0, r["left"])), "limit": int(r["limit"]), "synced": bool(r.get("synced"))}
+        # расширение считает в токенах: если запросов осталось меньше, говорим по ним
+        left = min(r["left"], int(req_headroom(m)) * REQ_TOKENS)
+        return {"model": m, "left": int(max(0, left)), "requests": int(req_headroom(m)), "limit": int(r["limit"]), "synced": bool(r.get("synced"))}
 
     fb = EXT_FALLBACK_MODEL if EXT_FALLBACK_MODEL and EXT_FALLBACK_MODEL != main_model else None
     return {"main": row(main_model), "fallback": row(fb), "cloudflare": bool(extra_available("cloudflare")),
@@ -455,19 +508,21 @@ def _strip_think(text: str) -> str:
 
 
 async def _extra_chat(name: str, messages: list[dict], *, json_mode: bool, temperature: float,
-                      max_tokens: int, timeout: int) -> tuple[str, str]:
+                      max_tokens: int, timeout: int, model: str | None = None) -> tuple[str, str]:
     """(content, err) от запасного провайдера (OpenAI-совместимый API)."""
     import time as _t
 
     st = _EXTRA_STATE[name]
     has_image = any(isinstance(m.get("content"), list) for m in messages)
     msgs = [dict(m) for m in messages]
-    model = CF_VISION_MODEL if has_image else CF_TEXT_MODEL
+    model = model or (CF_VISION_MODEL if has_image else CF_TEXT_MODEL)
     url = f"{CF_BASE_URL}/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
     key = CF_API_TOKEN
     if "qwen3" in model and msgs and isinstance(msgs[-1].get("content"), str):
         msgs[-1]["content"] += " /no_think"  # qwen3: без рассуждений — быстрее и дешевле
     payload = {"model": model, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens + 300}
+    if "qwen3" in model:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     label = "Cloudflare"
     try:
         async with aiohttp.ClientSession(connector=_connector()) as session:
@@ -490,6 +545,7 @@ async def _extra_chat(name: str, messages: list[dict], *, json_mode: bool, tempe
         return "", f"{label}: {e}"
     content = _strip_think(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     _events.append((_t.time(), USAGE_SOURCE.get(), f"{name}:{model}", _usage_tokens(data)))
+    _cf_note_neurons(data, model)
     if not content:
         st["fail"] += 1
         return "", f"{label} вернул пустой ответ"
@@ -497,9 +553,57 @@ async def _extra_chat(name: str, messages: list[dict], *, json_mode: bool, tempe
     return content, ""
 
 
-async def _cf_chat(messages, *, json_mode, temperature, max_tokens, timeout):
-    return await _extra_chat("cloudflare", messages, json_mode=json_mode, temperature=temperature,
-                             max_tokens=max_tokens, timeout=timeout)
+def _cf_note_neurons(data: dict, model: str) -> None:
+    """Расход Cloudflare за сутки по долям: quality — qwen, bg — фон, rest — остальное."""
+    try:
+        n = float(((data or {}).get("usage") or {}).get("neurons") or 0)
+    except (TypeError, ValueError, AttributeError):
+        n = 0.0
+    if n > 0:
+        share = "quality" if model == CF_QUALITY_MODEL else ("bg" if USAGE_SOURCE.get() == "bg" else "rest")
+        _cf_bg_note(images=0, neurons=n, share=share)
+
+
+def cf_neurons_today(share: str) -> float:
+    try:
+        return float((_cf_bg_state().get("neurons") or {}).get(share) or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def cf_quality_ok() -> bool:
+    """Можно ли сейчас взять qwen на Cloudflare (есть запас и дневная доля не выбрана)."""
+    return bool(CF_QUALITY_MODEL) and extra_available("cloudflare") and cf_neurons_today("quality") < CF_QUALITY_NEURONS
+
+
+async def _cf_quality(messages: list[dict], *, json_mode: bool, temperature: float,
+                      max_tokens: int, timeout: int) -> tuple[str, str]:
+    """Та же qwen на Cloudflare; ("", причина), если нельзя, не вышло или ответ не JSON."""
+    if not cf_quality_ok() or any(isinstance(m.get("content"), list) for m in messages):
+        return "", "qwen на Cloudflare недоступна"
+    content, err = await _extra_chat("cloudflare", messages, json_mode=json_mode, temperature=temperature,
+                                     max_tokens=max_tokens, timeout=timeout, model=CF_QUALITY_MODEL)
+    if content and json_mode and _extract_json(content) is None:
+        return "", "Cloudflare: не JSON"
+    return content, err
+
+
+async def _cf_chat(messages: list[dict], *, json_mode: bool, temperature: float,
+                   max_tokens: int, timeout: int, skip_quality: bool = False) -> tuple[str, str]:
+    """Последний уровень: сначала qwen на Cloudflare, потом дешёвая модель там же."""
+    err = ""
+    if not skip_quality:
+        content, err = await _cf_quality(messages, json_mode=json_mode, temperature=temperature,
+                                         max_tokens=max_tokens, timeout=timeout)
+        if content:
+            return content, ""
+    if not extra_available("cloudflare"):
+        return "", err or "Cloudflare: запас на сегодня кончился"
+    content, err = await _extra_chat("cloudflare", messages, json_mode=json_mode, temperature=temperature,
+                                     max_tokens=max_tokens, timeout=timeout)
+    if content and json_mode and _extract_json(content) is None:
+        return "", "Cloudflare: не JSON"
+    return content, err
 
 
 async def _groq_chat(
@@ -562,6 +666,7 @@ async def _groq_chat(
                 timeout=aiohttp.ClientTimeout(total=total),
             ) as resp:
                 body = await resp.text()
+                _note_request(payload["model"], resp.headers)
                 if resp.status != 200:
                     err = f"Groq HTTP {resp.status}: {body[:600]}"
                     logger.warning(
@@ -590,6 +695,7 @@ async def _groq_chat(
 
     last_err = ""
     used_fallback = False
+    tried_quality = False
     for attempt in range(retries + 1):
         # +1 попытка — только для запасной модели (иначе при retries=1 переключаться некуда)
         if attempt >= retries and not used_fallback:
@@ -621,6 +727,14 @@ async def _groq_chat(
             if re.search(r"Groq HTTP (400|401|403|404)\b", err or ""):
                 logger.warning("Groq: ошибка запроса, без повторов: %.200s", err)
                 break
+            if USAGE_SOURCE.get() == "ext" and is_daily_limit(err) and not tried_quality:
+                # расширению — сначала та же qwen на Cloudflare, и только потом модель послабее
+                tried_quality = True
+                content, _cf_err = await _cf_quality(messages, json_mode=json_mode, temperature=temperature,
+                                                     max_tokens=max_tokens, timeout=min(total, 90))
+                if content:
+                    LLM_LAST_ERROR = ""
+                    return content
             if (
                 fallback_model
                 and not used_fallback
@@ -664,16 +778,14 @@ async def _groq_chat(
     if USAGE_SOURCE.get() != "bg" and (
         is_daily_limit(last_err) or re.search(r"\b429\b|\b413\b|таймаут|HTTP 5\d\d", last_err or "")
     ):
-        for name in ("cloudflare",):
-            if not extra_available(name):
-                continue
-            content, err = await _extra_chat(name, messages, json_mode=json_mode, temperature=temperature,
-                                             max_tokens=max_tokens, timeout=min(total, 90))
-            if content and (not json_mode or _extract_json(content) is not None):
-                logger.info("%s выручил (Groq: %.120s)", name, last_err)
+        if extra_available("cloudflare"):
+            content, err = await _cf_chat(messages, json_mode=json_mode, temperature=temperature,
+                                          max_tokens=max_tokens, timeout=min(total, 90), skip_quality=tried_quality)
+            if content:
+                logger.info("cloudflare выручил (Groq: %.120s)", last_err)
                 LLM_LAST_ERROR = ""
                 return content
-            last_err = f"{last_err}; {err or name + ': не JSON'}"
+            last_err = f"{last_err}; {err or 'cloudflare: пусто'}"
     LLM_LAST_ERROR = last_err or "Groq не ответил"
     return ""
 
@@ -745,6 +857,7 @@ async def llm_chat_stream(
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=total),
             ) as resp:
+                _note_request(m, resp.headers)
                 if resp.status != 200:
                     body = await resp.text()
                     # Тело ошибки обязательно тащим дальше: в нём Groq пишет
@@ -773,6 +886,7 @@ async def llm_chat_stream(
 
     last_err = ""
     used_fb = False
+    tried_quality = False
     for attempt in range(retries + 1):
         # +1 попытка — только для запасной модели
         if attempt >= retries and not used_fb:
@@ -822,6 +936,15 @@ async def llm_chat_stream(
             _note_limit_error(cur["model"], last_err)
             if started:
                 raise
+            if is_daily_limit(last_err) and not tried_quality:
+                # сначала та же qwen на Cloudflare, и только потом модель послабее
+                tried_quality = True
+                content, _cf_err = await _cf_quality(messages, json_mode=json_mode, temperature=temperature,
+                                                     max_tokens=max_tokens, timeout=min(total, 90))
+                if content:
+                    LLM_LAST_ERROR = ""
+                    yield content
+                    return
             if (
                 fallback
                 and not used_fb
@@ -858,9 +981,9 @@ async def llm_chat_stream(
         is_daily_limit(last_err) or re.search(r"\b429\b|\b413\b|таймаут|HTTP 5\d\d|пустой ответ", last_err or "")
     ):
         if extra_available("cloudflare"):
-            content, err = await _extra_chat("cloudflare", messages, json_mode=json_mode, temperature=temperature,
-                                             max_tokens=max_tokens, timeout=min(total, 90))
-            if content and (not json_mode or _extract_json(content) is not None):
+            content, err = await _cf_chat(messages, json_mode=json_mode, temperature=temperature,
+                                          max_tokens=max_tokens, timeout=min(total, 90), skip_quality=tried_quality)
+            if content:
                 logger.info("cloudflare выручил stream (Groq: %.120s)", last_err)
                 LLM_LAST_ERROR = ""
                 yield content
@@ -1070,6 +1193,10 @@ VISION_DIM = contextvars.ContextVar("vision_dim", default=768)
 # но не больше CF_BG_VISION_CAP в сутки (UTC), чтобы запас Cloudflare остался
 # новым постам. Счётчик хранит бот в БД (CF_BG_STORE), иначе — в памяти.
 CF_BG_VISION_CAP = int(__import__("os").getenv("CF_BG_VISION_CAP", "100") or 100)
+# С лимитом Groq в 100 запросов фон чаще уходит сюда — вторая граница: картинки фона
+# останавливаются, когда за сутки ушло столько нейронов. Всего бесплатно 10 000:
+# 5000 — qwen (CF_QUALITY_NEURONS), 3500 — фон, остальное — дешёвой модели.
+CF_BG_NEURONS = 3500
 CF_BG_STORE = None            # (get() -> dict | None, set(dict)) — подставляет бот
 _cf_bg_mem: dict = {"day": "", "n": 0}
 VISION_VIA_CF = contextvars.ContextVar("vision_via_cf", default=False)
@@ -1099,12 +1226,16 @@ def cf_bg_vision_left() -> int:
 
 
 def cf_bg_vision_ok() -> bool:
-    return extra_available("cloudflare") and cf_bg_vision_left() > 0
+    return extra_available("cloudflare") and cf_bg_vision_left() > 0 and cf_neurons_today("bg") < CF_BG_NEURONS
 
 
-def _cf_bg_note() -> None:
+def _cf_bg_note(images: int = 1, neurons: float = 0.0, share: str = "bg") -> None:
     st = _cf_bg_state()
-    st["n"] = int(st.get("n", 0)) + 1
+    st["n"] = int(st.get("n", 0)) + images
+    if neurons:
+        spent = dict(st["neurons"]) if isinstance(st.get("neurons"), dict) else {}
+        spent[share] = round(float(spent.get(share) or 0) + neurons, 1)
+        st["neurons"] = spent
     _cf_bg_mem.update(st)
     if CF_BG_STORE:
         try:

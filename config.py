@@ -40,6 +40,11 @@ GROQ_TIMEOUT_SEC = int(os.getenv("GROQ_TIMEOUT_SEC") or 300)
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
 CF_TEXT_MODEL = os.getenv("CF_TEXT_MODEL", "@cf/google/gemma-4-26b-a4b-it").strip()  # qwen3-30b сняли 2026-11-20
+# Та же qwen, что и на Groq, — по качеству лучшая из бесплатных на Cloudflare, но дорогая
+# (~100–350 нейронов на запрос): берём первой, пока за сутки не ушло CF_QUALITY_NEURONS,
+# дальше — дешёвая CF_TEXT_MODEL. Пустая строка — не использовать.
+CF_QUALITY_MODEL = os.getenv("CF_QUALITY_MODEL", "@cf/qwen/qwen3.8-27b").strip()
+CF_QUALITY_NEURONS = int(os.getenv("CF_QUALITY_NEURONS") or 5000)
 CF_VISION_MODEL = os.getenv("CF_VISION_MODEL", "@cf/meta/llama-4-scout-17b-16e-instruct").strip()
 
 API_ID = int(os.getenv("API_ID") or 0)

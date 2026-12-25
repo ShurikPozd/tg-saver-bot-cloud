@@ -1981,12 +1981,12 @@ async function openStats(){
   ai.querySelector(".sub+.sub")?.remove();charts.append(ai);
   try{const j=await api("aistats",{});const NM={"qwen/qwen3.8-27b":"Основная (qwen)","openai/gpt-oss-120b":"Умная (gpt-oss-120b)",
       "openai/gpt-oss-20b":"Служебная (gpt-oss-20b)","whisper-large-v3-turbo":"Речь (whisper)"};
-    const rows=Object.entries(j).filter(([m,r])=>r.limit>0&&!/whisper/.test(m)).map(([m,r])=>[NM[m]||m,Math.max(0,r.left),
-      `${Math.round(Math.max(0,r.left)/1000)} из ${Math.round(r.limit/1000)} тыс.`]);
+    const rows=Object.entries(j).filter(([m,r])=>r.limit>0&&!/whisper/.test(m)).map(([m,r])=>[NM[m]||m,Math.max(0,Math.min(r.left/r.limit,r.req_limit?r.req_left/r.req_limit:1)),
+      r.req_limit&&r.req_left/r.req_limit<r.left/r.limit?`${r.req_left} из ${r.req_limit} запросов`:`${Math.round(Math.max(0,r.left)/1000)} из ${Math.round(r.limit/1000)} тыс.`]);
     ai.querySelectorAll(".sub").forEach((s,k)=>{if(k)s.remove()});
-    const mx=Math.max(...Object.values(j).map(r=>r.limit||0),1);
+    const mx=1;
     rows.forEach(([k,v,txt])=>{const r=el("div","hb"),t=el("div","t"),i=el("i");i.style.width=(v/mx*100)+"%";t.append(i);
-      r.append(el("span","l",k),t,el("span","v",txt));tipOn(r,`${k}: осталось ${txt} токенов`);ai.append(r)})}
+      r.append(el("span","l",k),t,el("span","v",txt));tipOn(r,`${k}: осталось ${txt}${/запросов/.test(txt)?"":" токенов"}`);ai.append(r)})}
   catch(e){ai.append(el("div","sub","Не удалось узнать расход ИИ"))}
 }
 // 🧹 Уборка: кандидаты с сервера → разбор по одному

@@ -54,11 +54,12 @@ class ExtFallbackTests(unittest.IsolatedAsyncioTestCase):
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
         self.saved = {k: getattr(c, k) for k in ("GROQ_BASE_URL", "GROQ_PROXY", "CF_ENABLED", "CF_ACCOUNT_ID",
-                                                  "CF_API_TOKEN", "CF_BASE_URL")}
+                                                  "CF_API_TOKEN", "CF_BASE_URL", "CF_QUALITY_MODEL")}
         c.GROQ_BASE_URL = f"http://127.0.0.1:{port}/openai/v1"
         c.GROQ_PROXY = None
         c.CF_ENABLED, c.CF_ACCOUNT_ID, c.CF_API_TOKEN = True, "acc", "tok"
         c.CF_BASE_URL = f"http://127.0.0.1:{port}/client/v4"
+        c.CF_QUALITY_MODEL = ""   # тут проверяем запасную Groq; qwen на Cloudflare — в test_request_limit
         for st in c._EXTRA_STATE.values():
             st["blocked_until"] = 0.0
 

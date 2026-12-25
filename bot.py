@@ -8016,7 +8016,8 @@ async def topics_backfill_loop():
                 if _is_night():
                     continue
                 model = next((m for m, need in ((_cat.SMART_MODEL, 60_000), (_cat.SERVICE_MODEL, 30_000))
-                              if _cat.day_headroom(m) >= need), None)
+                              if _cat.day_headroom(m) >= need
+                              and _cat.req_headroom(m) >= _cat.req_limit(m) * 0.4), None)
                 if not model:
                     continue
                 done = db.item_topics()
@@ -8345,8 +8346,18 @@ def _recat_keep(model: str) -> int:
     return int(keep)
 
 
+def _recat_keep_requests(model: str) -> float:
+    """Сколько суточных ЗАПРОСОВ не трогать фоном: у qwen — 60%, у остальных 30%
+    (они запасные для новых постов и расширения). Ночью ниже: к утру пополнится."""
+    keep = _cat.req_limit(model) * (0.6 if model == GROQ_CATEGORIZE_MODEL else 0.3)
+    if _is_night():
+        keep = max(0.0, keep - _cat.req_refill_per_sec(model) * _secs_until_morning())
+    return keep
+
+
 def _recat_has_budget(model: str | None) -> bool:
-    return bool(model) and _cat.day_headroom(model) - _recat_keep(model) >= RECAT_POST_COST
+    return (bool(model) and _cat.day_headroom(model) - _recat_keep(model) >= RECAT_POST_COST
+            and _cat.req_headroom(model) - _recat_keep_requests(model) >= 2)
 
 
 def _recat_models() -> tuple[str | None, str | None]:
@@ -8501,6 +8512,8 @@ def _limits_text() -> str:
         "",
         "У каждой модели свой запас — 200 000 токенов в сутки. Он пополняется равномерно "
         "(~8 300 в час). Пост стоит ~2 200 токенов, картинка — ещё ~2 100 (в фоновом доборе ~1 200).",
+        f"И отдельно — не больше {_cat.req_limit(GROQ_CATEGORIZE_MODEL)} запросов в сутки на модель: "
+        "пост — один запрос, картинка — ещё один.",
         "",
     ]
     unsynced = False
@@ -8521,12 +8534,16 @@ def _limits_text() -> str:
         cap = max(1, info["limit"])
         left = max(0, info["left"])
         lines.append(f"🧠 **{_short_model(m)}** — {', '.join(dict.fromkeys(roles[m]))}")
-        line = f"{_bar(left / cap)} {left * 100 // cap}% · ≈ {left // 2200} {_plural_posts(left // 2200)}"
+        req_cap, req_left = max(1, info["req_limit"]), max(0, info["req_left"])
+        frac = min(left / cap, req_left / req_cap)   # что кончится раньше: токены или запросы
+        posts = min(left // 2200, req_left)
+        line = f"{_bar(frac)} {int(frac * 100)}% · ≈ {posts} {_plural_posts(posts)}"
         deficit = cap - left
-        if deficit > 500:
-            hrs = deficit / _cat.refill_per_sec(m) / 3600
+        if deficit > 500 or req_left < req_cap:
+            hrs = max(deficit / _cat.refill_per_sec(m), (req_cap - req_left) / _cat.req_refill_per_sec(m)) / 3600
             line += f" · полный через ~{hrs:.0f} ч" if hrs >= 1 else f" · полный через ~{max(1, round(hrs * 60))} мин"
         lines.append(line)
+        lines.append(f"   осталось запросов: {req_left} из {req_cap}")
         if info["requests"]:
             spent = f"{info['spent']:,}".replace(",", " ")
             lines.append(f"   с запуска бота: запросов {info['requests']}, токенов {spent}")
