@@ -338,6 +338,18 @@ def text_has_url(text: str, key: str) -> bool:
     return False
 
 
+SOURCE_MARK = "✂️ Со страницы: "     # подпись отрывка текста (savetext.py): «✂️ Со страницы: Название⏎адрес»
+
+
+def split_source(stored: str) -> tuple[str, str]:
+    """Пост → (сам текст, подпись «откуда»). Не отрывок со страницы — подпись пустая."""
+    t = (stored or "").split("\n\n〔", 1)[0].rstrip()
+    body, sep, tail = t.rpartition("\n\n" + SOURCE_MARK)
+    if sep and re.fullmatch(r"[^\n]*\nhttps?://\S+", tail):
+        return body, SOURCE_MARK + tail
+    return stored or "", ""
+
+
 def find_saved(url: str, candidates_fn) -> dict | None:
     """Пост архива с этой же ссылкой. candidates_fn(fragments) → [{id, category,
     original_text}] (database.items_with_text_fragments)."""
@@ -346,7 +358,8 @@ def find_saved(url: str, candidates_fn) -> dict | None:
     if not key or not frags:
         return None
     for row in candidates_fn(frags):
-        if text_has_url(row.get("original_text") or "", key):
+        # отрывок с этой страницы — ещё не сама страница
+        if text_has_url(split_source(row.get("original_text"))[0], key):
             return row
     return None
 

@@ -56,6 +56,7 @@ import webarchive
 import share_summary
 import bookmarks
 import savelinks
+import savetext
 import extbackup
 import extsync
 import foldertidy
@@ -1062,7 +1063,7 @@ async def on_inline(event):
         summary = full.get("summary") or "—"
         # другу — без подвала канала («Подписаться на …»): премиум-эмодзи из него бот
         # всё равно показать не может (Telegram не даёт ботам), получались «🟦🟦»
-        caption = (postctx.strip_footer_md(strip_aux(full.get("original_text") or "")) or summary)[:1000]
+        caption = savetext.shorten(postctx.strip_footer_md(strip_aux(full.get("original_text") or "")) or summary, 1000)
         title = f"{theme_icon(cat, '📦')} {_fmt_short(summary, 60)}"
         descr = f"{cat} · #{full['id']}" + (f" · {full['source_channel']}" if full.get("source_channel") else "")
         art = await b.article(title=title, description=descr, text=caption, id=f"a{full['id']}", link_preview=False)
@@ -3295,7 +3296,12 @@ def _origin_matches(item, msg) -> bool:
             return True
         if not _norm_text(getattr(msg, "text", "") or ""):
             return False
-    a = _norm_text(strip_aux(item.get("original_text") or ""))
+    stored = strip_aux(item.get("original_text") or "")
+    if savelinks.split_source(stored)[1]:
+        # отрывок со страницы: текст чужой, в нём бывают скобки, звёздочки и одни ссылки — сверяем как есть
+        live = " ".join((getattr(msg, "raw_text", None) or getattr(msg, "text", "") or "").split())
+        return bool(live) and live[:80] == " ".join(stored.split())[:80]
+    a = _norm_text(stored)
     b = _norm_text(getattr(msg, "text", "") or "")
     if a or b:
         return bool(a and b and (a[:80] == b[:80] or a in b or b in a))
@@ -3328,6 +3334,13 @@ async def _origin_messages_checked(client, item) -> list:
 
 async def _resend_from_original(client, event, item) -> bool:
     """Переслать оригинальное сообщение(я) из чата, где оно было сохранено."""
+    # длинный отрывок со страницы занял несколько сообщений, а пост помнит только первое — шлём весь текст
+    # заново (и когда первое удалено: одним сообщением такой текст Telegram не примет)
+    parts = savetext.resend_parts(item.get("original_text") or "") if item.get("content_type") == "text" else []
+    if parts:
+        for text in parts:
+            await client.send_message(event.chat_id, text, parse_mode=None, link_preview=False)
+        return True
     checked = await _origin_messages_checked(client, item)
     if not checked:
         return False
@@ -8422,6 +8435,8 @@ async def _recat_text(item, refetch: bool | None = None, report: dict | None = N
     новым анализатором; распознанное дописываем в пост, чтобы больше не качать."""
     stored = (item.get("original_text") or "").strip()
     base = analyzer.llm_text_from_stored(stored)
+    if savelinks.split_source(stored)[1]:
+        return base    # отрывок со страницы хранится целиком, а в чате может быть лишь его начало (подпись к файлу)
     clean = postctx.clean_post_text(strip_aux(stored))
     stored_has_aux = has_aux(stored)
     weak = postctx.content_letters(clean["text"]) < analyzer.VISION_IF_LETTERS_BELOW
@@ -10400,6 +10415,8 @@ async def health_http() -> None:
     app.router.add_options("/api/save-video", handler_options)
     app.router.add_post("/api/save-links", handler_api_save_links)
     app.router.add_options("/api/save-links", handler_options)
+    app.router.add_post("/api/save-text", handler_api_save_text)
+    app.router.add_options("/api/save-text", handler_options)
     app.router.add_post("/api/backup", handler_api_backup)
     app.router.add_options("/api/backup", handler_options)
     app.router.add_post("/api/yq-sync", handler_api_yq_sync)
@@ -10466,7 +10483,10 @@ async def save_video(v: dict) -> tuple[int, dict]:
         return 503, {"error": "Бот сейчас не подключён к Telegram", "code": "tg_offline"}
     async with _save_video_lock():
         _activate_user(owner)
-        dup = db.find_by_text_fragments(ytvideo.link_fragments(v["video_id"]))
+        frags = ytvideo.link_fragments(v["video_id"])
+        # отрывок текста со страницы видео (savetext) — ещё не само видео
+        dup = next((r for r in db.items_with_text_fragments(frags)
+                    if any(f in savelinks.split_source(r["original_text"])[0] for f in frags)), None)
         if dup:
             return 200, {"ok": True, "status": "exists", "id": dup["id"], "category": dup["category"],
                          "icon": theme_icon(dup["category"], "📦")}
@@ -11052,6 +11072,128 @@ async def handler_api_save_links(request):
     else:
         summary = payload.get("status") or payload.get("code")
     logger.info("save-links %s ×%s → %s %s", req["mode"], len(req["items"]), status, summary)
+    return reply(payload, status)
+
+
+# ---------------------------- Выделенный текст из «Сборщика вкладок» ----------------------------
+# POST /api/save-text (X-Sec-Token) {text, url, title?, site?, anchor?}: отрывок со страницы → один пост
+# архива с полным текстом и подписью «откуда». В чате — сообщение, несколько подряд или файл (savetext.py).
+# Лимит новых постов — общий со ссылками.
+
+async def _send_quote(chat_id: int, q: dict) -> tuple[list, int]:
+    """Отрывок в чат. → (сообщения по порядку, None — не отправилось; сколько не дошло)."""
+    parts = savetext.messages(q["text"], q["title"], q["url"])
+    if len(parts) > savetext.MAX_PARTS:
+        import io
+        f = io.BytesIO(savetext.file_bytes(q))
+        f.name = savetext.file_name(q["title"])
+        post = await client.send_file(chat_id, f, caption=savetext.file_caption(q), parse_mode=None,
+                                      force_document=True)
+        return [post], 0
+    # карточка страницы — только у одиночного сообщения без своих ссылок (иначе Telegram покажет чужую)
+    preview = len(parts) == 1 and not re.search(r"https?://|\bwww\.", q["text"])
+    posts = []
+    for text in parts:
+        span = savetext.title_span(text, q["title"]) if q["anchor"] else None
+        entities = [types.MessageEntityTextUrl(span[0], span[1], q["anchor"])] if span else None
+        post = None
+        for attempt in range(2):
+            try:
+                post = await client.send_message(chat_id, text, parse_mode=None, link_preview=preview,
+                                                 formatting_entities=None if attempt else entities)
+                break
+            except Exception:
+                logger.warning("Отрывок: сообщение не отправилось (попытка %s)", attempt + 1, exc_info=True)
+                await asyncio.sleep(SAVE_LINKS_RESEND_PAUSE)
+        if post is None and not posts:
+            return [], len(parts)          # не дошло и первое — ничего не сохраняем, расширение попробует ещё раз
+        posts.append(post)
+    return posts, sum(1 for p in posts if p is None)
+
+
+async def save_text(q: dict) -> tuple[int, dict]:
+    """q — из savetext.parse_request(). Возвращает (HTTP-статус, ответ)."""
+    off = _links_offline()
+    if off:
+        return off
+    chat_id = _cached_owner()
+    async with _save_video_lock():
+        _activate_user(chat_id)
+        dup = savetext.find_saved(q, db.items_with_text_fragments)
+        if dup:
+            return 200, {"ok": True, **_link_found(dup)}
+        now = time.time()
+        wait = _links_retry_after(now)
+        if wait:
+            return 429, {"error": "Слишком много подряд", "code": "rate", "retryAfter": wait}
+        _save_links_times.append(now)
+        _cat.USAGE_SOURCE.set("ext")
+        try:
+            posts, unsent = await _send_quote(chat_id, q)
+        except Exception:
+            logger.warning("Отрывок: не отправился в Telegram", exc_info=True)
+            posts, unsent = [], 0
+        if not posts:
+            return 502, {"error": "Не получилось отправить в Telegram", "code": "tg_send"}
+        media = _msg_media(posts[0])
+        processing = None
+        try:
+            processing = await client.send_message(chat_id, "⏳ Сохраняю текст…", reply_to=posts[0].id)
+        except Exception:                  # без «⏳» просто некуда написать итог — сам текст сохраняем всё равно
+            logger.warning("Отрывок: «⏳» не отправилось", exc_info=True)
+        res = await _save(
+            client,
+            chat_id=chat_id,
+            processing=processing,
+            content_type=_primary_content_type(media),
+            analysis={"display": savetext.stored_text(q), "llm_text": savetext.llm_text(q), "aux": ""},
+            file_ids=media,
+            message_id=posts[0].id,
+            source_channel=q["site"] or None,
+            default_category=savelinks.default_category([], _existing_category_names()),
+        )
+    payload = {"ok": True, "status": "saved", "id": res["id"], "category": res["category"],
+               "icon": theme_icon(res["category"], "📦"), "queued": bool(res["failed"]),
+               "parts": len(posts), "file": bool(media)}
+    if unsent:
+        payload["unsent"] = unsent         # в архиве текст всё равно целиком
+    return 200, payload
+
+
+async def handler_api_save_text(request):
+    from aiohttp import web
+
+    cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Sec-Token",
+    }
+
+    def reply(payload, status=200):
+        return web.json_response(payload, status=status, headers=cors)
+
+    token = request.headers.get("X-Sec-Token", "")
+    if not EXT_SECRET or not hmac.compare_digest(token.encode("utf-8"), EXT_SECRET.encode("utf-8")):
+        return reply({"error": "forbidden", "code": "forbidden"}, 403)
+    raw = None
+    if (request.content_length or 0) <= savetext.MAX_BODY:
+        raw = await ytvideo.read_limited(request.content, savetext.MAX_BODY)
+    if raw is None:
+        return reply({"error": "body too large", "code": "too_large"}, 413)
+    try:
+        q = savetext.parse_request(json.loads(raw.decode("utf-8")))
+    except savetext.TooLong as e:
+        return reply({"error": str(e), "code": "too_large"}, 413)
+    except ytvideo.BadRequest as e:
+        return reply({"error": str(e), "code": "bad_request"}, 400)
+    except Exception:
+        return reply({"error": "json body expected", "code": "bad_request"}, 400)
+    try:
+        status, payload = await save_text(q)
+    except Exception:
+        logger.warning("save-text: сбой", exc_info=True)
+        return reply({"error": "Сбой в боте", "code": "internal"}, 500)
+    logger.info("save-text %s зн. → %s %s", len(q["text"]), status, payload.get("status") or payload.get("code"))
     return reply(payload, status)
 
 

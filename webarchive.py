@@ -18,6 +18,7 @@ import time
 import database as db
 import imghash
 import postctx
+import savetext
 from config import API_HASH, BOT_TOKEN
 
 logger = logging.getLogger(__name__)
@@ -146,7 +147,7 @@ def archive_data(icons: dict[str, str], bot_username: str = "", unseen: set | No
         text = postctx.strip_aux(stored) if postctx.has_aux(stored) else stored
         items.append({
             "id": r["id"], "c": r["category"], "t": r["content_type"], "s": r["summary"],
-            "x": (text or "")[:1500], "v": (aux or "")[:600], "d": (r["created_at"] or "")[:16],
+            "x": savetext.shorten(text or "", 1500), "v": (aux or "")[:600], "d": (r["created_at"] or "")[:16],
             "ch": r["source_channel"], "tg": r["tags"].strip(), "l": r["locked"],
             "nw": r["id"] in (unseen or ()), "tp": r.get("topics") or [],
             "ar": (arts[r["id"]][0] or "Статья") if r["id"] in arts else "",
