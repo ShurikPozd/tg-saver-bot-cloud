@@ -26,6 +26,7 @@ class FlushTests(Base):
             self.pushed.append(raw)
             return True
         for p in (mock.patch.object(bot, "_push_github_file", push), mock.patch.object(bot, "GITHUB_TOKEN", "t"),
+                  mock.patch.object(bot, "BOT_TOKEN", "1:test"),
                   mock.patch.object(bot, "_refresh_seed", lambda *_a: None),
                   mock.patch.object(db, "all_users", lambda: [UID])):
             p.start()
