@@ -515,6 +515,36 @@ def create_category(name: str, path: str = "", manual: bool = True):
     return True, name
 
 
+FOLDER_NOTE_MAX = 300
+
+
+def folder_notes() -> dict[str, str]:
+    """Пояснения хозяина {папка: что туда класть}: по ним ИИ выбирает папку для нового поста."""
+    try:
+        d = json.loads(get_setting("folder_notes", "{}") or "{}")
+    except ValueError:
+        d = {}
+    return {str(k): str(v) for k, v in d.items() if v} if isinstance(d, dict) else {}
+
+
+def set_folder_notes(new: dict[str, str]) -> None:
+    """Дописывает пояснения; пустое значение убирает пояснение."""
+    notes = folder_notes()
+    for name, text in new.items():
+        text = " ".join(str(text or "").split())[:FOLDER_NOTE_MAX]
+        if text:
+            notes[name] = text
+        else:
+            notes.pop(name, None)
+    set_setting("folder_notes", json.dumps(notes, ensure_ascii=False))
+
+
+def _rename_note(old: str, new: str) -> None:
+    note = folder_notes().get(old)
+    if note:
+        set_folder_notes({old: "", new: note})
+
+
 def rename_category(old: str, new: str):
     new = (new or "").strip()
     if not new:
@@ -539,6 +569,7 @@ def rename_category(old: str, new: str):
         conn.execute("UPDATE OR IGNORE icon_overrides SET category = ? WHERE category = ?", (new, old))
         conn.execute("UPDATE OR IGNORE category_tags SET category = ? WHERE category = ?", (new, old))
         conn.commit()
+    _rename_note(old, new)
     return True, new
 
 
@@ -563,6 +594,7 @@ def rename_twin(old: str, new: str) -> bool:
         conn.execute("UPDATE OR IGNORE icon_overrides SET category = ? WHERE category = ?", (new, old))
         conn.execute("UPDATE OR IGNORE category_tags SET category = ? WHERE category = ?", (new, old))
         conn.commit()
+    _rename_note(old, new)
     return True
 
 

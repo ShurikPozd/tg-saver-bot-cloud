@@ -246,13 +246,14 @@ def folder_page_keyboard(node: dict, parent_path: str = "", twin: str | None = N
     return rows
 
 
-def folder_more_keyboard(path: str, private: bool = False):
+def folder_more_keyboard(path: str, private: bool = False, own: str | None = None):
     btns = [Button.inline("✏️ Переименовать", data=f"renfolder|{path}"), Button.inline("📂 Переместить", data=f"mvfolder|{path}"),
             Button.inline("🏷 Теги папки", data=f"ftag|{path}"), Button.inline("🔗 Поделиться", data=f"share|{path}"),
             Button.inline("📤 Выгрузить в файл", data=f"xpf|{path}"), Button.inline("🗑 Удалить папку", data=f"folddel|{path}")]
     if private:
         btns.append(Button.inline("🔓 Не личная", data=f"pvdel|{path}"))
-    return _pairs(btns) + [[Button.inline("◀️ Назад", data=f"fold|{path}")]]
+    note = [[Button.inline("📝 Что сюда класть", data=f"fnote|{own}")]] if own else []
+    return note + _pairs(btns) + [[Button.inline("◀️ Назад", data=f"fold|{path}")]]
 
 
 def category_more_keyboard(category: str, locked: bool = False):
@@ -264,7 +265,8 @@ def category_more_keyboard(category: str, locked: bool = False):
     if not locked:
         btns.append(Button.inline("🔒 Заблокировать", data=f"catlock|{category}"))
     btns.append(Button.inline("🗑 Удалить папку", data=f"catdel:{category}"))
-    return _pairs(btns) + [[Button.inline("◀️ Назад", data=f"cat:{category}")]]
+    return ([[Button.inline("📝 Что сюда класть", data=f"fnote|{category}")]] + _pairs(btns)
+            + [[Button.inline("◀️ Назад", data=f"cat:{category}")]])
 
 
 PICK_MAX = 90   # Telegram принимает не больше 100 кнопок в сообщении

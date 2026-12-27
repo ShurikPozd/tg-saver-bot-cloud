@@ -753,6 +753,7 @@ async def _ai_categorize(
         channel_prior=prior,
         model=model,
         fallback_model=fallback_model,
+        notes=db.folder_notes(),
     )
     if result.get("llm_ok") is False:
         return None
@@ -2943,7 +2944,7 @@ async def _finish_back(event, act: dict, back_data: str):
 
 # Вопросы, которые уступают новому посту: переслал пост вместо ответа — вопрос снимается, пост сохраняется.
 # Своё голосовое — это ответ на вопрос, а не пост.
-PENDING_YIELDS = ("ask", "coll_new", "coll_rename", "comment", "remind_custom")
+PENDING_YIELDS = ("ask", "coll_new", "coll_rename", "comment", "remind_custom", "folder_note")
 
 
 async def on_new_message(event):
@@ -3118,7 +3119,7 @@ async def on_new_message(event):
                 logger.info("PENDING %s auto-cancelled (new post arrives)", pending_kind)
                 await _delete_pending_prompt(event.client, msg.chat_id, popped)
             else:
-                if (pending_kind in ("comment", "remind_custom", "ask") and not text and not getattr(msg, "fwd_from", None)
+                if (pending_kind in ("comment", "remind_custom", "ask", "folder_note") and not text and not getattr(msg, "fwd_from", None)
                         and (getattr(msg, "voice", None) or getattr(msg, "video_note", None))):
                     text = await _voice_to_text(msg)
                     if not text:
@@ -3662,6 +3663,23 @@ async def _handle_pending_action(event, act: dict, text: str):
             await _finish_action(event, act, show_item_view, item_id)
             return
 
+        if kind == "folder_note":
+            cat = act["target"]
+            row = db.get_category_row(cat)
+            if not row:
+                await event.respond("Папка не найдена.")
+                return
+            if not (text or "").strip():
+                await event.respond("Нужен текст. Нажми «📝 Что сюда класть» ещё раз.")
+                return
+            db.set_folder_notes({cat: "" if text.strip() in ("-", "—", "–") else text})
+            group = (row["group"] or "").strip("/")
+            if group and db.folder_twin(group) == cat:
+                await _finish_action(event, act, show_folder_page, group)
+            else:
+                await _finish_action(event, act, show_category_page, cat, 0)
+            return
+
         if kind == "rename_cat":
             old = act["target"]
             row = db.get_category_row(old)
@@ -3938,7 +3956,8 @@ def _merge_all(merge: dict[str, str]) -> int:
 
 async def web_sort(uid: int, body: dict) -> dict:
     """Готовая раскладка одним разом (владелец, POST /a/<token>/edit/sort): merge {папка: куда влить},
-    moves {папка: [id]}, path {папка: где лежит}, gone [имена, которые больше не заводить].
+    moves {папка: [id]}, path {папка: где лежит}, gone [имена, которые больше не заводить],
+    notes {папка: что туда класть}.
     Посты и папки под замком не трогает; в чат уходит отчёт с «↩️ Отменить»."""
     def names(d):
         return {str(k).strip(): v for k, v in (d if isinstance(d, dict) else {}).items()
@@ -3950,8 +3969,13 @@ async def web_sort(uid: int, body: dict) -> dict:
     bad = sorted({d for d in [*merge.values(), *moves] if d not in have and d not in path}
                  | {n for n, p in path.items() if len(foldertidy._segs(p)) > foldertidy.MAX_LEVEL}
                  | {s for s, d in merge.items() if s == d or d in merge})
-    if bad or not (merge or path or moves):
+    notes = names(body.get("notes"))
+    bad += sorted(n for n in notes if n not in have and n not in path)
+    if bad or not (merge or path or moves or notes):
         return {"ok": False, "bad": bad}
+    db.set_folder_notes(notes)
+    if not (merge or path or moves):
+        return {"ok": True, "changed": False, "moved": 0, "folders": len(have), "notes": len(db.folder_notes())}
 
     def locked(name):
         row = db.get_category_row(name)
@@ -5180,6 +5204,22 @@ async def on_callback(event):
         await show_item_view(event, item_id, edit=True)
         return
 
+    if data_s.startswith("fnote|"):
+        category = data_s.split("|", 1)[1]
+        if not db.get_category_row(category):
+            await event.answer("Папка не найдена", alert=True)
+            return
+        note = db.folder_notes().get(category)
+        text = (f"📝 Что класть в «{category}»\n\n"
+                + (f"Сейчас: {note}\n\n" if note else "Пока не написано — я сужу только по названию папки.\n\n")
+                + "Напиши своими словами, какие посты сюда, а какие нет. По этой подсказке я выбираю папку для новых постов."
+                + ("\nУбрать подсказку — отправь «-»." if note else ""))
+        act = {"kind": "folder_note", "target": category}
+        sid = pending.push(event.chat_id, act, f"📝 Что класть в «{category}»", replay={"kind": "text", "text": text})
+        msg = await _prompt(event, text)
+        pending.set_msg(event.chat_id, sid, msg.id)
+        return
+
     if data_s.startswith("rencat|"):
         category = data_s.split("|", 1)[1]
         act = {"kind": "rename_cat", "target": category}
@@ -5456,7 +5496,7 @@ async def on_callback(event):
     if data_s.startswith(("fmore|", "cmore|")):
         kind, path = data_s.split("|", 1)
         if kind == "fmore":
-            rows = folder_more_keyboard(path, db.in_private(path))
+            rows = folder_more_keyboard(path, db.in_private(path), db.folder_twin(path))
         else:
             row = db.get_category_row(path)
             if not row:
