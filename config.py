@@ -45,6 +45,9 @@ CF_TEXT_MODEL = os.getenv("CF_TEXT_MODEL", "@cf/google/gemma-4-26b-a4b-it").stri
 # дальше — дешёвая CF_TEXT_MODEL. Пустая строка — не использовать.
 CF_QUALITY_MODEL = os.getenv("CF_QUALITY_MODEL", "@cf/qwen/qwen3.8-27b").strip()
 CF_QUALITY_NEURONS = int(os.getenv("CF_QUALITY_NEURONS") or 5000)
+# «Точнее» в переводе слова (расширение YouTube, /api/word): той же qwen, но из своей доли —
+# слова не съедают запас сводок. Слово стоит 25–40 нейронов, то есть 1000 — это 25–40 слов в сутки.
+CF_WORD_NEURONS = int(os.getenv("CF_WORD_NEURONS") or 1000)
 CF_VISION_MODEL = os.getenv("CF_VISION_MODEL", "@cf/meta/llama-4-scout-17b-16e-instruct").strip()
 
 API_ID = int(os.getenv("API_ID") or 0)

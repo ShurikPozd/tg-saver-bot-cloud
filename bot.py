@@ -8521,7 +8521,7 @@ def _limits_text() -> str:
     if by_src:
         names = {"posts": "🆕 новые посты", "bg": "🔁 фон и ночной добор", "retry": "⏳ дораспознавание",
                  "cf": "☁️ Cloudflare",
-                 "ext": "🧩 расширение YouTube", "service": "🛠 авто-порядок, подпапки, «Уточнить»"}
+                 "ext": "🧩 расширение YouTube", "word": "🔤 «Точнее» в переводе слов (Cloudflare)", "service": "🛠 авто-порядок, подпапки, «Уточнить»"}
         lines.append("**Кто тратил за сутки** (с запуска бота):")
         total = sum(v[0] for v in by_src.values()) or 1
         for src, (tok, req) in sorted(by_src.items(), key=lambda x: -x[1][0]):
@@ -10165,6 +10165,8 @@ async def health_http() -> None:
     app.router.add_options("/api/yq-sync", handler_options)
     app.router.add_post("/api/ext-sync", handler_api_ext_sync)
     app.router.add_options("/api/ext-sync", handler_options)
+    app.router.add_post("/api/word", handler_api_word)
+    app.router.add_options("/api/word", handler_options)
     app.router.add_post("/api/weekly-report", handler_api_weekly_report)
     app.router.add_options("/api/weekly-report", handler_options)
     ytqueue.register(app, owner=_cached_owner, check_init_data=webarchive.check_init_data,
@@ -10970,6 +10972,52 @@ async def handler_api_yq_sync(request):
     snap = ytqueue.load()
     want = bool(rev) and (not snap or snap.get("rev") != rev)
     return reply({"ok": True, "marks": ytqueue.marks_list(ytqueue.load_marks()), "want": want})
+
+
+WORD_MAX_BODY = 16 * 1024
+WORD_ERRORS = {
+    "off": ("Запасной ИИ не настроен", 503),
+    "limit": ("Запас ИИ для слов на сегодня кончился", 429),
+    "ai": ("ИИ не ответил", 502),
+}
+
+
+async def handler_api_word(request):
+    """POST /api/word {word, phrase, text}: «Точнее» в переводе слова. Ответ {ok, word, note, phrase}.
+    Отдельный адрес, а не признак в /api/chat: старый бот ответит 404 и не потратит запрос Groq."""
+    from aiohttp import web
+
+    cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Sec-Token",
+    }
+
+    def fail(text, code, status):
+        return web.json_response({"error": text, "code": code}, status=status, headers=cors)
+
+    token = request.headers.get("X-Sec-Token", "")
+    if not EXT_SECRET or not hmac.compare_digest(token.encode("utf-8"), EXT_SECRET.encode("utf-8")):
+        return fail("forbidden", "forbidden", 403)
+    raw = await ytvideo.read_limited(request.content, WORD_MAX_BODY)
+    if raw is None:
+        return fail("Слишком длинный отрывок", "too_large", 413)
+    try:
+        body = json.loads(raw.decode("utf-8"))
+        word, phrase, text = (" ".join(str(body.get(k) or "").split()) for k in ("word", "phrase", "text"))
+    except Exception:
+        return fail("json body expected", "bad_request", 400)
+    if not word or len(word) > 400:
+        return fail("Нужно слово или короткое выражение", "bad_request", 400)
+    owner = _cached_owner()
+    if owner:
+        _activate_user(owner)   # счётчик нейронов — в базе владельца: переживает перезапуск
+    phrase = phrase[:800] or word
+    out, code = await _cat.explain_word(word, phrase, text[:1500] or phrase)
+    if not out:
+        text_err, status = WORD_ERRORS.get(code, WORD_ERRORS["ai"])
+        return fail(text_err, code, status)
+    return web.json_response({"ok": True, **out}, headers=cors)
 
 
 EXT_SYNC_LIMIT = (120, 600)   # у каждого расширения, на все компьютеры вместе: 120 запросов за 10 минут
