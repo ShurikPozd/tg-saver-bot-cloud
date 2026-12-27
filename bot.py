@@ -7437,7 +7437,7 @@ async def web_bridge(uid: int, body: dict) -> dict:
     try:
         if kind == "cb":
             src = body.get("src")
-            ev = _WebEvent(cap, str(body.get("data") or "").encode()[:256], int(src) if src else None)
+            ev = _WebEvent(cap, str(body.get("data") or "").encode()[:256], int(src) if str(src or "").lstrip("-").isdigit() else None)
             await on_callback(ev)
         elif kind == "cmd":
             await _web_cmd(_WebEvent(cap), str(body.get("name") or ""))
@@ -10418,6 +10418,7 @@ async def health_http() -> None:
     app.router.add_post("/api/save-text", handler_api_save_text)
     app.router.add_options("/api/save-text", handler_options)
     app.router.add_post("/api/backup", handler_api_backup)
+    app.router.add_post("/api/flush", handler_api_flush)
     app.router.add_options("/api/backup", handler_options)
     app.router.add_post("/api/yq-sync", handler_api_yq_sync)
     app.router.add_options("/api/yq-sync", handler_options)
@@ -11963,6 +11964,46 @@ async def _backup_on_shutdown():
             db.set_current_user(prev)
 
 
+def _flush_sig(ts: str) -> str:
+    return hmac.new(BOT_TOKEN.encode(), f"flush.{ts}".encode(), "sha256").hexdigest()
+
+
+async def handler_api_flush(request):
+    """POST /api/flush: новый экземпляр бота просит этот, старый, сохранить свежие правки."""
+    from aiohttp import web
+
+    ts = request.headers.get("X-Flush-Time", "")
+    sig = request.headers.get("X-Flush-Sign", "")
+    if not ts.isdigit() or abs(time.time() - int(ts)) > 300 or not hmac.compare_digest(sig.encode(), _flush_sig(ts).encode()):
+        return web.json_response({"error": "forbidden"}, status=403)
+    for _ in range(20):                 # копия уже идёт — в неё могли не попасть последние правки
+        if not _backup_in_flight:
+            break
+        await asyncio.sleep(0.5)
+    await _backup_on_shutdown()
+    return web.json_response({"ok": True})
+
+
+async def _ask_previous_to_save(timeout: float = 15) -> bool:
+    """При обновлении Render сперва поднимает новый экземпляр, а старому шлёт SIGTERM, когда новый уже
+    прочитал копию из GitHub, — правки после последней копии терялись. Поэтому до чтения копии просим
+    старый экземпляр (адрес бота ещё ведёт на него) сохраниться. Его нет — просто идём дальше."""
+    base = webarchive.public_url()
+    if not base or not GITHUB_TOKEN:
+        return False
+    import aiohttp
+
+    ts = str(int(time.time()))
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
+            async with s.post(f"{base}/api/flush", headers={"X-Flush-Time": ts, "X-Flush-Sign": _flush_sig(ts)}) as resp:
+                logger.info("Прежний экземпляр сохранил правки перед заменой: %s", resp.status)
+                return resp.status == 200
+    except Exception as e:
+        logger.info("Прежний экземпляр не ответил (%s) — читаю последнюю копию", type(e).__name__)
+        return False
+
+
 async def _send_tg_backup(user_id: int, reason: str = "Ежедневная") -> None:
     """Тихая копия экспорта: складывает снимок в запасной файл, GitHub, канал-хранилище —
     без отправки файла и пояснений в чат (это не спам, а страховка)."""
@@ -12549,6 +12590,7 @@ def main():
                 )
             except (NotImplementedError, RuntimeError, ValueError):
                 pass  # Windows: сигналы в asyncio не поддерживаются
+            await _ask_previous_to_save()   # до подключения: пока /healthz не готов, адрес ведёт на старый экземпляр
 
         # Подключение к Telegram. FloodWait ждём через asyncio.sleep (event loop
         # жив, /healthz отвечает) — иначе Render убивает деплой по «no open ports»,
