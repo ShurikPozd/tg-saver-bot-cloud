@@ -142,7 +142,7 @@ class CollectionTests(Base):
         self.assertEqual(bot.coll_create("подарки МАМЕ"), cid)          # то же имя — та же подборка
         bot.coll_toggle(cid, [a, b, secret], True)
         self.assertEqual(keyboards.collections_with(a), 1)
-        rows = keyboards.view_keyboard(a, "Игры")
+        rows = keyboards.item_more_keyboard(a)
         self.assertIn("🧩 В подборках: 1", [getattr(x, "text", "") for r in rows for x in r])
         bot._shares_set({"s1": {"kind": "coll", "val": cid}})
         data = webarchive.archive_data({}, "", None, bot.get_share("s1"))

@@ -58,6 +58,7 @@ import bookmarks
 import savelinks
 import extbackup
 import extsync
+import foldertidy
 import ytqueue
 import ytvideo
 import categorizer as _cat
@@ -84,12 +85,9 @@ from keyboards import (
     service_keyboard,
     maybe_pending_label,
     folder_page_keyboard,
-    merge_source_keyboard,
-    category_keyboard_rows,
+    pick_folder_keyboard,
     items_keyboard,
     view_keyboard,
-    move_keyboard,
-    sel_move_keyboard,
     mvcat_pick_keyboard,
     mvfolder_pick_keyboard,
     confirm_delete_keyboard,
@@ -399,7 +397,7 @@ SETTINGS_DEFAULTS = {
     "cleanup_empty": "1",
     "auto_order_posts": "10",
     "subfolders_enabled": "1",
-    "subfolders_min": "5",
+    "subfolders_min": "10",
     "subfolders_in_auto": "1",
     "audio_vision": "1",
     "dedup_check": "1",
@@ -962,12 +960,11 @@ async def _save_single(client: TelegramClient, msg, media_group_id: str | None =
 
 async def cmd_start(event):
     await event.respond(
-        "👋 Привет! Я бот для сохранения контента.\n\n"
-        "Просто пересылай мне сообщения, посты, альбомы с фото и видео — "
-        "я сам пойму, о чём пост, и разложу по папкам.\n\n"
-        "Кнопки под сообщением — папки, помощник, поиск, последние посты.\n"
-        "⚙️ Настройки — автозамок, распознавание фото и голоса, быстрые действия.\n"
-        "Также доступны команды: /categories /search /stats /recent /export /settings /help",
+        "👋 Привет! Я храню то, что жалко потерять.\n\n"
+        "1. Перешли мне пост, фото, видео или ссылку.\n"
+        "2. Я пойму, о чём он, и сам положу в нужную папку.\n"
+        "3. Понадобится — открой «📂 Папки» или нажми «🔍 Поиск» и напиши, что помнишь.\n\n"
+        "Положил не туда? Под сообщением есть «📂 Переместить».",
         buttons=main_keyboard(),
     )
 
@@ -1146,11 +1143,11 @@ async def cmd_pending(event):
     es = pending.entries(event.chat_id)
     if not es:
         await event.respond(
-            "📭 Висящих вопросов нет. Бот не ждёт от тебя ответов.",
+            "📭 Бот ни о чём не спрашивает — отвечать не на что.",
             buttons=main_keyboard(),
         )
         return
-    lines = [f"📬 Висящих вопросов: {len(es)}", ""]
+    lines = [f"📬 Ждут ответа: {len(es)}", ""]
     rows = []
     for i, e in enumerate(es, 1):
         lines.append(f"{i}. {e.get('label') or 'Вопрос'}")
@@ -1695,38 +1692,24 @@ async def cmd_help(event):
     sender_id = getattr(event, "sender_id", None)
     is_admin = sender_id is not None and int(sender_id) == int(_cached_owner() or 0)
     text = (
-        "🤖 Как пользоваться:\n\n"
-        "• Пересылай мне посты, сообщения, альбомы — сохранятся в папку по содержанию\n"
-        "• 📂 Папки — всё сохранённое по темам: папки и подпапки\n"
-        "• В карточке поста: 📂 переместить · ✏️ название · 🏷 теги · ⏰ напомнить · 🧩 в подборку, остальное — «⋯ Ещё»\n"
-        "• 🔍 Поиск — по тексту и дате\n"
-        "• 🗑 Корзина — недавно удалённое, можно вернуть\n"
-        "• 🕘 Последние — свежие сохранения\n"
-        "• ⚙️ Настройки — автозамок, распознавание фото и голоса, быстрые действия\n"
-        "• 🔁 Дубли — найти и убрать повторяющиеся вложения\n"
-        "• 💾 Экспорт — выгрузить архив в файл\n\n"
-        "Команды:\n"
-        "• /categories — папки\n"
-        "• /recent [N] — последние сохранения (по умолчанию 10)\n"
-        "• /items <id | a-b | id1,id2> — показать посты по id / диапазону / перечню\n"
-        "• /search <текст> — поиск по тексту, описаниям, тегам и тому, что ИИ увидел на картинке или услышал в видео\n"
-        "• /archive <дни> — перенести посты старше N дней в «Архив»\n"
-        "• /dups — найти и убрать повторяющиеся вложения\n"
-        "• /stats — статистика\n"
-        "• /ask <вопрос> — ❓ ответ по твоим постам\n"
-        "• /ai [просьба] — 🤖 помощник: наведёт порядок, перенесёт, переименует, объединит, найдёт по смыслу\n"
-        "• /web или кнопка «📚 Архив» у поля ввода — архив с картинками прямо в Telegram\n"
-        "• В любом чате набери @имя_бота и слово — найденное из архива отправится в один тап\n"
-        "• /menu — вернуть кнопки снизу, если пропали\n"
-        "• /limits — лимиты бесплатного ИИ и фоновые очереди\n"
-        "• /yt — очередь YouTube из расширения на телефоне\n"
-        "• /checkbackup — проверить, что копия из GitHub восстанавливается целиком\n"
-        "• /info — информация о последнем бэкапе\n"
-        "• /settings — настройки\n"
-        "• /export — скачать архив\n"
-        "• /help — эта справка\n\n"
-        "Папки создаёт и раскладывает искусственный интеллект, "
-        "так что они могут быть любыми — по содержанию, а не по типу файла."
+        "❓ Как пользоваться\n\n"
+        "Сохранить — перешли сюда пост, фото, видео, ссылку или голосовое. Папку подберу сам.\n"
+        "Найти — «🔍 Поиск», словами или по смыслу: «мем с котом».\n"
+        "Не та папка — «📂 Переместить» под сообщением.\n"
+        "Удалить — «🗑 Удалить» в карточке; пост полежит в корзине, его можно вернуть.\n"
+        "Навести порядок — «🤖 Помощник»: напиши обычными словами, что сделать.\n"
+        "Посмотреть картинками — кнопка «📚 Архив» слева от поля ввода.\n\n"
+        "Остальное — «📂 Папки» → «🛠 Сервис»: спросить архив, напоминания, подборки, теги, дубли, уборка, "
+        "а в «⋯ Ещё» — календарь, статистика, копия архива и прочее редкое.\n\n"
+        "Команды, если удобнее печатать:\n"
+        "/search <текст> — поиск\n"
+        "/ask <вопрос> — ответ по твоим постам\n"
+        "/ai <просьба> — помощник\n"
+        "/recent [сколько] — последние сохранения\n"
+        "/items 5-12 — посты по номерам\n"
+        "/archive <дни> — старые посты в папку «Архив»\n"
+        "/menu — вернуть кнопки снизу\n"
+        "Ещё: /categories /stats /dups /cleanup /limits /yt /export /info /checkbackup /settings"
     )
     if is_admin:
         text += (
@@ -1902,6 +1885,21 @@ async def show_locked_list(event):
         logger.error("Не удалось показать список заблокированных: %s", e)
 
 
+def _pick_title(title: str, path: str) -> str:
+    return title + (f"\n📁 {path.replace('/', ' › ')}" if path else "")
+
+
+def _move_suggest(item: dict, limit: int = 3) -> list[str]:
+    """Папки, где уже лежат похожие посты, — чаще всего нужна одна из них."""
+    text = f"{item.get('summary') or ''}\n{strip_aux(item.get('original_text') or '')}"
+    try:
+        near = db.similar_items(text, limit=8, exclude_id=item["id"])
+    except Exception:
+        near = []
+    free = {c["category"] for c in db.get_categories() if not c["locked"]} - {item["category"]}
+    return list(dict.fromkeys(c for _s, c in near if c in free))[:limit]
+
+
 async def show_folder_page(event, path: str):
     path = (path or "").strip("/")
     if not path:
@@ -1923,7 +1921,7 @@ async def show_folder_page(event, path: str):
         for it in twin_items:
             it["tags"] = db.get_item_tags(it["id"])
         _mark_new(twin_items)
-    await _nav_send(event, f"{tags}{emoji} {lock}{path}  ({node['count']}):",
+    await _nav_send(event, f"{tags}{emoji}{lock} {path.replace('/', ' › ')} — {node['count']} {_plural_posts(node['count'])}",
                     buttons=folder_page_keyboard(node, parent, twin, twin_items, twin_total))
 
 
@@ -2405,23 +2403,23 @@ def _plural_posts(n: int) -> str:
 
 
 _SETTINGS_NOTES = {
-    "auto_apply": "авто-порядок и еженедельный «Порядок в папках» раскладывают сами и присылают отчёт с кнопкой «↩️ Отменить»; выключено — сначала покажут план и подождут «Применить»",
-    "photo_vision": "ИИ смотрит на картинку или кадр видео, если подписи мало, и раскладывает по тому, что на ней",
-    "audio_vision": "голосовые, кружки и речь в видео расшифровываются и учитываются при раскладке",
-    "link_enrich": "уточняет название и описание по ссылке (YouTube и др.)",
-    "quick_actions": "кнопки «Переместить / Название / Теги» сразу после сохранения",
-    "dedup_check": "предупреждает, если такой файл или похожая картинка уже есть в архиве",
+    "auto_apply": "порядок в папках навожу сам и присылаю отчёт с «↩️ Отменить»; выключено — сначала спрошу",
+    "photo_vision": "смотрю, что на картинке, если подписи мало",
+    "audio_vision": "слушаю голосовые и речь в видео",
+    "link_enrich": "узнаю название и описание по ссылке",
+    "quick_actions": "«Переместить», «Название», «Теги» сразу после сохранения",
+    "dedup_check": "предупреждаю, если такое уже есть в архиве",
     "link_check": "каждую ночь бот проверяет часть сохранённых ссылок (весь архив — примерно за неделю); если страница удалена, пост помечается «🪦 ссылка умерла» и пишет тебе — а сохранённый текст статьи остаётся",
     "article_text": "для постов со ссылкой бот один раз забирает текст статьи: поиск находит её по содержимому, а текст остаётся, даже если сайт её удалит (ИИ не тратится)",
-    "weekly_cleanup": "по субботам в 12:00 МСК помощник смотрит архив и присылает план уборки (дубли, лишние папки); без «Применить» ничего не меняет",
-    "night_recat": "с 01:00 до 08:00 МСК дораспознаёт посты, где ИИ раньше гадал вслепую, на остатке бесплатного лимита",
-    "cleanup_monthly": "15-го числа в 12:00 МСК бот присылает посты, которые, возможно, уже не нужны: мёртвые ссылки, копии, давно не открытые. Разбираешь по одному, без тебя ничего не удаляется (ИИ не тратится; /cleanup — прямо сейчас)",
-    "auto_lock": "после ручных правок пост защищается, чтобы авто-порядок и перераспознавание его не трогали",
+    "weekly_cleanup": "по субботам в 12:00 МСК помощник ищет дубли и лишние папки. Делает сразу или сначала спрашивает — как выбрано в «Сортировать без вопросов»",
+    "night_recat": "по ночам заново смотрю посты, где в первый раз не понял, о чём они",
+    "cleanup_monthly": "15-го числа предлагаю разобрать лишнее: мёртвые ссылки, копии, забытое. Сам ничего не удаляю",
+    "auto_lock": "пост, который ты переложил или переименовал, сам больше не двигаю",
     "cleanup_empty": "авто-порядок удаляет папки без единого поста",
-    "auto_order_posts": "после N новых постов ИИ объединяет папки-дубли и раскладывает их по общим папкам",
-    "subfolders_enabled": "если в папке копится несколько похожих постов, бот предложит подпапку",
-    "subfolders_min": "сколько похожих постов нужно для подпапки",
-    "subfolders_in_auto": "проверять подпапки при каждом авто-порядке, а не только по кнопке",
+    "auto_order_posts": "после N новых постов сливаю папки-двойники и убираю лишние",
+    "subfolders_enabled": "если в большой папке (от 40 постов) набралась отдельная тема, для неё появится подпапка",
+    "subfolders_min": "сколько постов на одну тему нужно для подпапки",
+    "subfolders_in_auto": "проверять это самому раз в неделю, а не только по кнопке",
     "lock_move": "автозамок после ручного перемещения",
     "lock_rename": "автозамок после ручного переименования",
     "lock_create": "автозамок для папок, созданных вручную",
@@ -3071,7 +3069,7 @@ async def on_new_message(event):
             await _do_search(event, text)
         return
 
-    if text.startswith("📬 Висящих") or text == "📭 Вопросов нет":
+    if text.startswith(("📬 Висящих", "📬 Ждут ответа")) or text == "📭 Вопросов нет":
         await cmd_pending(event)
         return
 
@@ -3846,30 +3844,97 @@ async def _subfolders_propose(items: list[dict], category: str, min_posts: int, 
     return plan
 
 
-async def _subfolders_preview() -> list[dict]:
-    """Строит {chat: план подпапок} без применения. Возвращает (lines, plan)."""
-    min_posts = max(int(db.get_setting("subfolders_min", "5") or 5), 2)
-    lines = ["🧩 Подпапки — план:"]
+async def _subfolders_preview() -> tuple[list[str], list[dict]]:
+    """Ищет, какие подпапки выделить, ничего не меняя. Возвращает (lines, plan).
+
+    Делим только большие папки и не глубже трёх уровней: раньше делилось всё подряд от 5 постов,
+    и архив рассыпался на сотни папок, а каждый заход стоил ~160 запросов к ИИ при лимите 100 в сутки."""
+    min_posts = max(int(db.get_setting("subfolders_min", "10") or 10), 5)
     plan = []
-    for c in db.get_categories():
+    names = _existing_category_names()
+    for c in sorted(db.get_categories(), key=lambda c: -c["count"]):
         cat = c["category"]
         group = (c.get("group") or "").strip("/")
-        if c.get("locked") or db.folder_locked(group):
+        path = _subfolders_path(cat, group)
+        if c["count"] < foldertidy.SPLIT_FROM:
+            break
+        if c.get("locked") or db.folder_locked(group) or db.folder_locked(path) or not foldertidy.level_ok(path):
             continue
         items = [i for i in db.get_items_by_category(cat, limit=500) if not i.get("locked")]
-        props = await _subfolders_propose(items, cat, min_posts, group)
-        for p in props:
-            path = p["path"]
-            if db.folder_locked(path):
-                continue
-            p["category"] = cat
-            p["group_parent"] = group
-            p["ids"] = [iid for iid in p["ids"]]
-            plan.append(p)
-            lines.append(f"  • «{cat}» → «{p['topic']}» ({len(p['ids'])} постов)")
+        for p in await _subfolders_propose(items, cat, min_posts, group):
+            if foldertidy.good_new_name(p["topic"], names):
+                p.update(category=cat, group_parent=group)
+                plan.append(p)
+                names.append(p["topic"])
+    plan = sorted(plan, key=lambda p: -len(p["ids"]))[:foldertidy.MAX_NEW]
+    lines = ["🧩 Можно выделить в подпапки:"]
+    lines += [f"  • «{p['category']}» → «{p['topic']}» ({len(p['ids'])} постов)" for p in plan]
     if not plan:
-        lines.append("  Ничего не нашлось — похожих подтем меньше минимума (или всё заблокировано).")
+        lines = [f"🧩 Новые подпапки не нужны. Делю только папки от {foldertidy.SPLIT_FROM} постов, "
+                 f"и только если на одну тему набирается хотя бы {min_posts}."]
     return lines, plan
+
+
+def _compact_plan() -> dict:
+    """План «собрать мелкие подпапки» (без ИИ). Папки с постами под замком остаются как есть."""
+    held = {it["category"] for it in db.get_locked_items()}
+    cats = [dict(c, keep=c["category"] in held) for c in db.get_categories()]
+    return foldertidy.compact_plan(cats, db.get_locked_folders())
+
+
+def _compact_result(plan: dict) -> tuple[int, int]:
+    """(сколько папок с постами сейчас, сколько станет)."""
+    now = {c["category"] for c in db.get_categories()}
+    return len(now), len((now | set(plan["path"])) - set(plan["merge"]))
+
+
+def _compact_apply(plan: dict) -> list[str]:
+    was, _ = _compact_result(plan)
+    filled = db.filled_folders()
+    for name, path in plan["path"].items():
+        db.ensure_category(name)
+        db.set_category_path(name, path)
+    moved = 0
+    for src, dst in plan["merge"].items():
+        moved += db.merge_categories(src, dst, lock_items=False)
+        assistant._drop_if_empty(src)
+    for get, put in ((_channel_rules, _channel_rules_set), (_topic_rules, _topic_rules_set)):
+        rules = get()
+        new = {k: plan["merge"].get(v, v) for k, v in rules.items()}
+        if new != rules:
+            put(new)
+    db.drop_emptied_folders(filled)
+    db.set_setting("last_subfolders", str(int(time.time())))   # собрали — неделю сами ничего не делим
+    big = db.get_categories()[:12]
+    return [f"🧲 Собрал мелкие подпапки: было {was}, стало {len(db.get_categories())}.",
+            f"Ни один пост не удалён, {moved} переехали из мелких подпапок в общие папки.", "",
+            "Самые большие теперь:"] + [f"• {theme_icon(c['category'], '📦')} {c['category']} — {c['count']}" for c in big]
+
+
+COMPACT_AUTO_FROM = 80   # столько подпапок руками не заводят — это следы старой автосортировки
+
+
+async def _compact_once(uid: int) -> bool:
+    """Один раз собирает обратно подпапки, которые наплодила старая автосортировка. Отмена — неделю."""
+    if db.get_setting("migr_compact", "") == "1" or len(db.get_categories()) < COMPACT_AUTO_FROM:
+        return False
+    plan = _compact_plan()
+    if not plan["merge"]:
+        return False
+    if db.get_setting("auto_apply", "1") != "1":
+        was, now = _compact_result(plan)
+        await client.send_message(uid, f"🧲 Подпапок стало слишком много: {was}. Могу собрать мелкие в общие папки — "
+                                       f"останется {now}. Посты не удаляются, вернуть можно неделю.",
+                                  buttons=[[Button.inline("🧲 Собрать", data="compact_go"),
+                                            Button.inline("Оставить так", data="dismiss")]], parse_mode=None, silent=True)
+        db.set_setting("migr_compact", "1")
+        return True
+    lines, changed, key = _apply_with_undo(lambda: _compact_apply(plan), [])
+    db.set_setting("migr_compact", "1")
+    if changed:
+        await client.send_message(uid, "\n".join(lines) + "\n\nВернуть как было — «↩️ Отменить» (неделю).",
+                                  buttons=_applied_buttons(key), parse_mode=None, silent=True)
+    return changed
 
 
 def _subfolders_apply(plan: list[dict]) -> list[str]:
@@ -3891,7 +3956,7 @@ def _subfolders_apply(plan: list[dict]) -> list[str]:
                 continue
             db.set_category_path(category, p["path"])
             moved_cats.add(category)
-        ok, _ = db.create_category(p["topic"], p["path"])
+        ok, _ = db.create_category(p["topic"], p["path"], manual=False)
         if not ok:
             continue
         moved = 0
@@ -3910,8 +3975,13 @@ def _subfolders_apply(plan: list[dict]) -> list[str]:
     return lines
 
 
-async def _auto_order_plan() -> tuple[list[str], dict]:
-    """Строит план авто-порядка БЕЗ применения. Возвращает (строки-превью, план)."""
+SUBFOLDERS_EVERY = 7 * 86400   # сами по себе подпапки пересматриваются раз в неделю, а не каждые 10 постов
+
+
+async def _auto_order_plan(auto: bool = False) -> tuple[list[str], dict]:
+    """Строит план авто-порядка БЕЗ применения. Возвращает (строки-превью, план).
+    auto — бот запустил его сам: крупные папки не сливает и разложенное не перекладывает,
+    иначе посты кочуют из папки в папку после каждого захода."""
     cats = db.get_categories()
     if not cats:
         return ["⚡ Авто-порядок: папок нет."], {}
@@ -3924,6 +3994,8 @@ async def _auto_order_plan() -> tuple[list[str], dict]:
         if locked.get(src) or locked.get(dst) or dst not in valid:
             continue
         cnt = next((c["count"] for c in cats if c["category"] == src), 0)
+        if auto and cnt >= foldertidy.SPLIT_FROM:
+            continue
         merges.append({"src": src, "dst": dst, "count": cnt})
 
     moved_away = {m["src"] for m in merges}
@@ -3932,13 +4004,13 @@ async def _auto_order_plan() -> tuple[list[str], dict]:
     folders_map: dict[str, list[str]] = {}
     for folder, names in res.get("folders", {}).items():
         folder_name = folder.strip("/")
-        if folder_name in category_names:
+        if folder_name in category_names or not foldertidy.level_ok(folder_name):
             continue
         members = []
         for name in names:
             if name in moved_away or locked.get(name) or name not in valid:
                 continue
-            if folder_name == name:
+            if folder_name == name or (auto and current_folder.get(name)):
                 continue
             if db.folder_locked(current_folder.get(name, "")) or db.folder_locked(folder_name):
                 continue
@@ -3950,8 +4022,11 @@ async def _auto_order_plan() -> tuple[list[str], dict]:
             "skip_sub": set(), "dissolve": _lonely_folders(cats, moved_away, folders_map), "skip_dis": set()}
 
     if db.get_setting("subfolders_enabled", "1") == "1" and db.get_setting("subfolders_in_auto", "1") == "1":
-        sub_lines, sub_plan = await _subfolders_preview()
-        plan["subfolders"] = sub_plan
+        last = float(db.get_setting("last_subfolders", "0") or 0)
+        if not auto or time.time() - last > SUBFOLDERS_EVERY:
+            _lines, plan["subfolders"] = await _subfolders_preview()
+            if auto:
+                db.set_setting("last_subfolders", str(int(time.time())))
 
     lines = _plan_lines(plan)
     return lines, plan
@@ -4222,7 +4297,7 @@ async def _auto_order_notify(client: TelegramClient, chat_id: int, user_id: int)
         return
     _auto_order_busy[chat_id] = True
     try:
-        lines, plan = await _auto_order_plan()
+        lines, plan = await _auto_order_plan(auto=True)
         if plan:
             plan = _plan_drop_rejected(plan)
             lines = _plan_lines(plan)
@@ -4496,7 +4571,7 @@ async def on_callback(event):
             key, direction = parts[1], parts[2]
             cycles = {
                 "auto_order_posts": ["0", "5", "10", "15", "20", "30", "50"],
-                "subfolders_min": ["3", "4", "5", "8", "10", "15"],
+                "subfolders_min": ["8", "10", "15", "20", "30"],
                 "backup_every_posts": ["0", "3", "5", "10", "20", "50"],
             }
             if key in cycles and direction in ("up", "down"):
@@ -4512,6 +4587,10 @@ async def on_callback(event):
                 await show_settings(event, "more")
                 await event.answer("Готово!")
                 return
+
+    if data_s == "export":
+        await cmd_export(event)
+        return
 
     if data_s == "back_to_cats" or data_s == "to_folders":
         await show_root_page(event)
@@ -4859,6 +4938,23 @@ async def on_callback(event):
             pass
         return
 
+    if data_s == "compact":
+        plan = _compact_plan()
+        if not plan["merge"]:
+            await event.edit(f"🧲 Мелких подпапок нет: в каждой хотя бы {foldertidy.KEEP_MIN} постов.",
+                             buttons=[[Button.inline("◀️ Назад", data="svc_order")]])
+            return
+        was, now = _compact_result(plan)
+        await event.edit(f"🧲 Собрать мелкие подпапки\n\nПодпапки, где меньше {foldertidy.KEEP_MIN} постов, вольются в папку, "
+                         f"в которой лежат. Сейчас папок {was}, останется {now}. Посты не удаляются, вернуть можно неделю.",
+                         buttons=[[Button.inline("✅ Собрать", data="compact_go"), Button.inline("◀️ Назад", data="svc_order")]])
+        return
+
+    if data_s == "compact_go":
+        lines, _changed, key = _apply_with_undo(lambda: _compact_apply(_compact_plan()), [])
+        await event.edit("\n".join(lines), buttons=_applied_buttons(key), parse_mode=None)
+        return
+
     if data_s == "subfolders_preview":
         if db.get_setting("subfolders_enabled", "1") != "1":
             await event.answer("Подпапки отключены в настройках", alert=True)
@@ -4888,9 +4984,9 @@ async def on_callback(event):
         except Exception:
             pass
         await event.edit("⏳ Создаю подпапки...")
-        lines = _subfolders_apply(plan)
+        lines, _changed, key = _apply_with_undo(lambda: _subfolders_apply(plan), [])
         await event.edit("🧩 Готово:\n" + ("\n".join(lines) if lines else "  Ничего не применено."),
-                         buttons=[[Button.inline("📂 К папкам", data="back_to_cats")]])
+                         buttons=_applied_buttons(key), parse_mode=None)
         return
 
     if data_s == "subfolders_cancel":
@@ -4905,22 +5001,25 @@ async def on_callback(event):
             pass
         return
 
-    if data_s == "merge":
-        cats = [c for c in db.get_categories() if not c["locked"]]
-        if len(cats) < 2:
+    if data_s == "merge" or data_s.startswith("mgsrc|"):
+        if len([c for c in db.get_categories() if not c["locked"]]) < 2:
             await event.answer("Нужно минимум 2 незаблокированные папки", alert=True)
             return
-        await event.edit("🔀 Что объединить? (источник):", buttons=merge_source_keyboard(cats))
+        path = data_s.partition("|")[2]
+        await event.edit(_pick_title("🔀 Какую папку влить в другую?", path), buttons=pick_folder_keyboard(
+            db.get_tree(), path, lambda p: f"mgsrc|{p}", lambda c: f"merge_src|{c}", "svc_order"))
         return
 
-    if data_s.startswith("merge_src|"):
-        src = data_s.split("|", 1)[1]
-        merge_flow[event.chat_id] = src
-        cats = [c for c in db.get_categories() if not c["locked"] and c["category"] != src]
-        if not cats:
-            await event.answer("Некуда объединять", alert=True)
+    if data_s.startswith(("merge_src|", "mgdst|")):
+        kind, path = data_s.split("|", 1)
+        if kind == "merge_src":
+            merge_flow[event.chat_id], path = path, ""
+        src = merge_flow.get(event.chat_id)
+        if not src:
+            await event.answer("Сессия объединения истекла", alert=True)
             return
-        await event.edit(f"Перенести элементы из «{src}» в:", buttons=category_keyboard_rows(cats))
+        await event.edit(_pick_title(f"🔀 Куда влить «{src}»?", path), buttons=pick_folder_keyboard(
+            db.get_tree(), path, lambda p: f"mgdst|{p}", lambda c: f"merge_dst|{c}", "merge", skip=src))
         return
 
     if data_s.startswith("merge_dst|"):
@@ -5287,7 +5386,7 @@ async def on_callback(event):
                 await event.answer("Папка не найдена", alert=True)
                 return
             rows = category_more_keyboard(path, bool(row["locked"]))
-        await _nav_send(event, f"⋯ Ещё · папка «{path.rpartition('/')[2]}»", buttons=rows)
+        await _nav_send(event, f"⋯ Папка «{path.rpartition('/')[2]}» — что сделать?", buttons=rows)
         return
 
     if data_s == "nodata_show":
@@ -5689,14 +5788,14 @@ async def on_callback(event):
         await run_bulk_recat(event, ids, category)
         return
 
-    if data_s.startswith("selmv|"):
-        category = data_s.split("|", 1)[1]
-        entry = _sel_entry(event.chat_id, category)
-        if not entry["ids"]:
+    if data_s.startswith(("selmv|", "selin|")):
+        category, _, path = data_s.split("|", 1)[1].partition("|")
+        if not _sel_entry(event.chat_id, category)["ids"]:
             await event.answer("Ничего не выбрано", alert=True)
             return
-        cats = [c for c in db.get_categories() if not c["locked"]]
-        await event.edit("📂 Переместить выбранное в:", buttons=sel_move_keyboard(category, cats))
+        await event.edit(_pick_title("📂 Куда переместить выбранное?", path), buttons=pick_folder_keyboard(
+            db.get_tree(), path, lambda p: f"selin|{category}|{p}", lambda c: f"selmvgo|{category}|{c}",
+            f"selclear|{category}", skip=category))
         return
 
     if data_s.startswith("selmvgo|"):
@@ -6387,8 +6486,9 @@ async def on_callback(event):
         )
         return
 
-    if data_s.startswith("move:"):
-        item_id = int(data_s.split(":")[1])
+    if data_s.startswith(("move:", "mvin:")):
+        _, sid, path = (data_s + ":").split(":", 2)
+        item_id, path = int(sid), path.rstrip(":")
         item = db.get_item(item_id)
         if not item:
             await event.answer("Не найдено!", alert=True)
@@ -6396,11 +6496,9 @@ async def on_callback(event):
         if item["locked"]:
             await event.answer("🔒 Элемент заблокирован — снимите замок", alert=True)
             return
-        cats = [c for c in db.get_categories() if not c["locked"]]
-        if not cats:
-            await event.answer("Нет доступных папок", alert=True)
-            return
-        await event.edit("📂 Переместить в папку:", buttons=move_keyboard(item_id, cats))
+        await event.edit(_pick_title("📂 Куда переместить?", path), buttons=pick_folder_keyboard(
+            db.get_tree(), path, lambda p: f"mvin:{item_id}:{p}", lambda c: f"mvset:{item_id}:{c}",
+            f"card:{item_id}", skip=item["category"], suggest=() if path else _move_suggest(item)))
         return
 
     if data_s.startswith("mvset:"):
@@ -8931,8 +9029,9 @@ ORDER_TEXT = (
     "Проще всего — попросить помощника: он сам найдёт дубли, лишние папки и разбросанные "
     "родственные папки и покажет план. Ничего не меняется без «✅ Применить».\n\n"
     "Или вручную:\n"
+    "• 🧲 Собрать мелкие — подпапки, где всего несколько постов, вольются в общую папку\n"
+    "• 🧩 Выделить подпапки — для большой темы внутри большой папки\n"
     "• ⚡ Авто-порядок — ИИ предложит слить дубли и разложить по общим папкам\n"
-    "• 🧩 Подпапки — похожие посты внутри папки → подпапки\n"
     "• 🔀 Объединить папки — слить посты двух папок\n"
     "• 🔁 Перераспознать… — заново разложить посты"
 )
@@ -9376,6 +9475,9 @@ async def structure_migrations_loop():
                 db.set_setting("migr_flatten_double", "1")
                 if done:
                     logger.info("Двойные папки убраны (user=%s): %s", uid, done)
+            if await _compact_once(uid):
+                logger.info("Мелкие подпапки собраны (user=%s): стало %s", uid, len(db.get_categories()))
+                _refresh_icon_overrides()
         except Exception as e:
             logger.warning("Правка структуры (user=%s): %s", uid, e)
         finally:

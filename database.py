@@ -493,7 +493,8 @@ def name_taken(name: str) -> str | None:
     return None
 
 
-def create_category(name: str, path: str = ""):
+def create_category(name: str, path: str = "", manual: bool = True):
+    """manual=False — папку завёл сам бот: опустеет — уберётся при чистке пустых."""
     name = (name or "").strip()
     path = (path or "").strip("/")
     if not name:
@@ -507,8 +508,8 @@ def create_category(name: str, path: str = ""):
         return False, f"Занято: {taken}"
     with get_connection() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO categories(name, group_name, manual) VALUES (?, ?, 1)",
-            (name, path or None),
+            "INSERT OR IGNORE INTO categories(name, group_name, manual) VALUES (?, ?, ?)",
+            (name, path or None, 1 if manual else 0),
         )
         conn.commit()
     return True, name
@@ -971,7 +972,7 @@ def cleanup_empty(include_manual: bool = False) -> None:
             (1 if include_manual else 0,),
         )
         cur = conn.execute("SELECT name FROM folders WHERE locked = 0").fetchall()
-        for (name,) in cur:
+        for (name,) in sorted(cur, key=lambda r: -r[0].count("/")):   # сначала вложенные: иначе цепочка пустых папок остаётся
             pref = name + "/"
             has_child = conn.execute(
                 "SELECT 1 FROM categories WHERE group_name = ? OR group_name LIKE ? LIMIT 1",
@@ -982,6 +983,27 @@ def cleanup_empty(include_manual: bool = False) -> None:
             ).fetchone()
             if not has_child and not has_folder:
                 conn.execute("DELETE FROM folders WHERE name = ?", (name,))
+        conn.commit()
+
+
+def filled_folders() -> set[str]:
+    """Папки, где есть посты (в самой папке или глубже)."""
+    out = set()
+    for c in get_categories():
+        segs = [s for s in (c["group"] or "").split("/") if s]
+        out.update("/".join(segs[:i]) for i in range(1, len(segs) + 1))
+    return out
+
+
+def drop_emptied_folders(before: set[str]) -> None:
+    """Убирает папки, которые опустели (были в before = filled_folders() до правки). Созданные пустыми не трогает."""
+    gone = before - filled_folders()
+    with get_connection() as conn:
+        held = {(g or "").strip("/") for (g,) in conn.execute("SELECT group_name FROM categories").fetchall()}
+        for path in sorted(gone, key=lambda p: -p.count("/")):
+            rest = {n for (n,) in conn.execute("SELECT name FROM folders").fetchall()} | held
+            if not any(x == path and x in held or x.startswith(path + "/") for x in rest):
+                conn.execute("DELETE FROM folders WHERE name = ? AND COALESCE(locked, 0) = 0", (path,))
         conn.commit()
 
 

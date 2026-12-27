@@ -258,7 +258,7 @@ class AutoApplyTests(Base):
     def run_auto(self):
         self.cl.log.clear()
 
-        async def fake():
+        async def fake(auto=False):
             return ["план"], self.plan()
         with mock.patch.object(bot, "_auto_order_plan", fake):
             asyncio.run(bot._auto_order_notify(self.cl, UID, UID))

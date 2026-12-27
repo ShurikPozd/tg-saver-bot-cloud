@@ -15,6 +15,11 @@ SIMILAR_MAX_BITS = 20      # из 256
 ASPECT_TOLERANCE = 0.12    # относительная разница пропорций
 
 
+def _flat(bits: int) -> bool:
+    """Чёрный или одноцветный кадр: отпечаток почти из одних нулей, под него «похоже» что угодно."""
+    return bits.bit_count() < 12
+
+
 def dhash(image_bytes: bytes) -> str | None:
     try:
         from PIL import Image
@@ -30,7 +35,7 @@ def dhash(image_bytes: bytes) -> str | None:
             row = px[y * (HASH_SIDE + 1):(y + 1) * (HASH_SIDE + 1)]
             for x in range(HASH_SIDE):
                 bits = (bits << 1) | (1 if row[x] > row[x + 1] else 0)
-        return f"{w / h:.3f}:{bits:064x}"
+        return None if _flat(bits) else f"{w / h:.3f}:{bits:064x}"
     except Exception as e:
         logger.info("Отпечаток картинки не посчитан: %s", e)
         return None
@@ -44,7 +49,10 @@ def distance(a: str, b: str) -> int | None:
         ra, rb = float(ra), float(rb)
         if abs(ra - rb) / max(ra, rb) > ASPECT_TOLERANCE:
             return None
-        return bin(int(ha, 16) ^ int(hb, 16)).count("1")
+        ha, hb = int(ha, 16), int(hb, 16)
+        if _flat(ha) or _flat(hb):
+            return None
+        return (ha ^ hb).bit_count()
     except Exception:
         return None
 
@@ -57,8 +65,9 @@ def similar_pairs(known: list[tuple[int, str]]) -> list[tuple[int, int, int]]:
         try:
             ratio, hx = h.split(":", 1)
             ratio = float(ratio)
-            if ratio > 0:
-                parsed.append((ratio, int(hx, 16), iid))
+            bits = int(hx, 16)
+            if ratio > 0 and not _flat(bits):
+                parsed.append((ratio, bits, iid))
         except ValueError:
             continue
     out = []
