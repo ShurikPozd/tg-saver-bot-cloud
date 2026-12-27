@@ -169,6 +169,57 @@ class ArchiveTests(Base):
             self.assertIn(("☆ В избранное", f"qfav:{a}"), _rows(self.press(f"qfav:{a}")[-1][2]))
             self.assertEqual(db.favorites(), [])
 
+    def test_folders_of_pictures_are_not_split_by_looks(self):
+        for name in ("девушка с длинными волосами", "Длинные волосы", "Девушки в постели", "Две девушки", "Короткие видео"):
+            self.assertFalse(ft.good_new_name(name, []), name)
+        self.assertTrue(ft.good_new_name("Тёмные души", []))
+        self.assertTrue(ft.wordless([("photo", "https://t.me/x #art"), ("photo", ""), ("text", "")]))
+        self.assertFalse(ft.wordless([("photo", "Разбор новой игры студии с подробностями и датой выхода")] * 3 + [("photo", "")]))
+        for i in range(50):
+            db.save_item("Арты", "photo", summary=f"Аниме-девушка {i}", original_text="#art", file_id=None, message_id=i + 1, chat_id=UID)
+        asked = []
+
+        async def groups(name, items, n):
+            asked.append(name)
+            return {}
+        with mock.patch.object(bot, "propose_subgroups", groups):
+            asyncio.run(bot._subfolders_preview())
+        self.assertEqual(asked, [])
+
+    def test_removed_folder_is_not_made_again(self):
+        self.fill("Кошки", 3, "Мемы/Кошки")
+        self.fill("Мемы", 60, "Мемы")
+        self.press("merge_src|Кошки")
+        self.press("merge_dst|Мемы")
+        self.assertEqual(bot._gone_folders(), ["Кошки"])
+        ids = [i["id"] for i in db.get_items_by_category("Мемы", limit=50)]
+
+        async def groups(*_a):
+            return {"Кошка": ids[:15], "Собаки": ids[15:30]}
+        with mock.patch.object(bot, "propose_subgroups", groups):
+            _l, plan = asyncio.run(bot._subfolders_preview())
+        self.assertEqual([p["topic"] for p in plan], ["Собаки"])
+
+    def test_sort_plan_with_undo(self):
+        a = self.fill("ИИ и нейросети", 4, "Технологии/ИИ")
+        b = self.fill("Технологии", 5, "Технологии")
+        held = self.fill("Сейф", 2)
+        db.set_item_locked(b[0], True)
+        db.set_category_locked("Сейф", True)
+        before = db.structure_snapshot()
+        plan = {"path": {"ИИ": "Технологии/ИИ"}, "merge": {"ИИ и нейросети": "ИИ", "Сейф": "ИИ"},
+                "moves": {"ИИ": [b[0], b[1], held[0], 999]}, "gone": ["Длинные волосы"]}
+        r = asyncio.run(bot.web_sort(UID, plan))
+        self.assertEqual((r["ok"], r["moved"]), (True, 5))
+        self.assertEqual({c["category"]: c["count"] for c in db.get_categories()}, {"ИИ": 5, "Технологии": 4, "Сейф": 2})
+        self.assertEqual(set(bot._gone_folders()), {"ИИ и нейросети", "Длинные волосы"})
+        self.press(next(d for _t, d in _rows(self.cl.log[-1][2]) if d.startswith("aundo:")))
+        self.assertEqual(db.structure_snapshot(), before)
+        self.assertEqual({len(db.get_items_by_category(n)) for n in ("ИИ и нейросети",)}, {len(a)})
+        for bad in ({}, {"merge": {"Технологии": "Нет такой"}}, {"moves": {"Нет такой": b}}, {"path": {"Х": "а/б/в/г"}}):
+            self.assertFalse(asyncio.run(bot.web_sort(UID, bad))["ok"], bad)
+        self.assertEqual(db.structure_snapshot(), before)
+
     def test_question_button_only_when_there_is_question(self):
         def labels():
             return [t for r in kb.main_keyboard() for b in r for t in

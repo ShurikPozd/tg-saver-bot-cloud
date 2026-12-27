@@ -10,6 +10,7 @@ KEEP_MIN = 10       # подпапка меньше — это не тема, а
 SPLIT_FROM = 40     # папку меньше делить незачем: её и так видно за пару перелистываний
 MAX_LEVEL = 3       # Развлечения → Игры → Моды; глубже человек уже не находит
 MAX_NEW = 3         # новых подпапок за один раз
+WORDLESS_MAX = 0.3  # картинок без подписи больше — папку не делить: видна только внешность, а не тема
 
 _GENERIC = re.compile(r"(групп\w*|разно\w*|разны\w*|друг\w*|проч\w*|общ\w*|остальн\w*|смешанн\w*|other|misc)\b", re.I)
 
@@ -32,10 +33,27 @@ def _stems(name: str) -> frozenset:
 def good_new_name(name: str, existing) -> bool:
     """Годится ли имя для новой подпапки: не общее слово и не двойник уже существующей."""
     name = (name or "").strip()
-    if len(name) < 2 or "/" in name or _GENERIC.match(name):
+    if len(name) < 2 or "/" in name or _GENERIC.match(name) or looks_name(name):
         return False
     st = _stems(name)
     return bool(st) and all(_stems(e) != st for e in existing)
+
+
+_LOOKS = re.compile(r"\b(волос\w*|прич[её]ск\w*|глазами|в постели|на кровати|в купальник\w*|в платье|ушками|"
+                    r"коротк\w+ видео|(две|три|несколько) девуш\w+)\b", re.I)
+
+def looks_name(name: str) -> bool:
+    """Имя описывает, что нарисовано («девушка с длинными волосами»), а не тему."""
+    return bool(_LOOKS.search(name or ""))
+
+
+def wordless(posts: list[tuple[str, str]]) -> bool:
+    """posts: [(вид поста, свой текст)]. True — в папке в основном картинки без подписи (арты, мемы).
+    ИИ видит у них только описание картинки и делит по причёскам и позам — такую папку не дробим."""
+    if not posts:
+        return False
+    bare = sum(kind != "text" and len(re.sub(r"https?://\S+|[@#]\w+", "", text or "").strip()) < 40 for kind, text in posts)
+    return bare / len(posts) > WORDLESS_MAX
 
 
 def level_ok(path: str) -> bool:

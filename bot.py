@@ -771,7 +771,7 @@ async def _ai_categorize(
                 alt = cur_it["category"]
         result.update({"category": alt or "Другое", "proposed_new": proposed,
                        "confidence": min(float(result.get("confidence") or 0.5), 0.59)})
-        if proposed in _newcat_declined():
+        if proposed in _newcat_declined() or not foldertidy.good_new_name(proposed, _gone_folders()):
             result.pop("proposed_new", None)
         elif exclude_id:
             _note_newcat_offer(proposed, exclude_id)
@@ -804,6 +804,21 @@ def _note_newcat_offer(name: str, item_id: int) -> None:
 
 
 NEWCAT_ASK_AT = 3
+
+
+def _gone_folders() -> list[str]:
+    """Папки, которые уже убрали (влили в другие): сам бот их заново не заводит и не предлагает."""
+    try:
+        return [str(x) for x in json.loads(db.get_setting("gone_folders", "[]") or "[]")]
+    except Exception:
+        return []
+
+
+def _note_gone(names) -> None:
+    cur = _gone_folders()
+    new = [n for n in dict.fromkeys(names) if n and n not in cur]
+    if new:
+        db.set_setting("gone_folders", json.dumps((cur + new)[-600:], ensure_ascii=False))
 
 
 def _newcat_declined() -> list[str]:
@@ -3852,7 +3867,7 @@ async def _subfolders_preview() -> tuple[list[str], list[dict]]:
     и архив рассыпался на сотни папок, а каждый заход стоил ~160 запросов к ИИ при лимите 100 в сутки."""
     min_posts = max(int(db.get_setting("subfolders_min", "10") or 10), 5)
     plan = []
-    names = _existing_category_names()
+    names = _existing_category_names() + _gone_folders()
     for c in sorted(db.get_categories(), key=lambda c: -c["count"]):
         cat = c["category"]
         group = (c.get("group") or "").strip("/")
@@ -3862,6 +3877,8 @@ async def _subfolders_preview() -> tuple[list[str], list[dict]]:
         if c.get("locked") or db.folder_locked(group) or db.folder_locked(path) or not foldertidy.level_ok(path):
             continue
         items = [i for i in db.get_items_by_category(cat, limit=500) if not i.get("locked")]
+        if foldertidy.wordless([(i.get("content_type") or "", strip_aux(i.get("original_text") or "")) for i in items]):
+            continue
         for p in await _subfolders_propose(items, cat, min_posts, group):
             if foldertidy.good_new_name(p["topic"], names):
                 p.update(category=cat, group_parent=group)
@@ -3895,21 +3912,78 @@ def _compact_apply(plan: dict) -> list[str]:
     for name, path in plan["path"].items():
         db.ensure_category(name)
         db.set_category_path(name, path)
-    moved = 0
-    for src, dst in plan["merge"].items():
-        moved += db.merge_categories(src, dst, lock_items=False)
-        assistant._drop_if_empty(src)
-    for get, put in ((_channel_rules, _channel_rules_set), (_topic_rules, _topic_rules_set)):
-        rules = get()
-        new = {k: plan["merge"].get(v, v) for k, v in rules.items()}
-        if new != rules:
-            put(new)
+    moved = _merge_all(plan["merge"])
     db.drop_emptied_folders(filled)
     db.set_setting("last_subfolders", str(int(time.time())))   # собрали — неделю сами ничего не делим
     big = db.get_categories()[:12]
     return [f"🧲 Собрал мелкие подпапки: было {was}, стало {len(db.get_categories())}.",
             f"Ни один пост не удалён, {moved} переехали из мелких подпапок в общие папки.", "",
             "Самые большие теперь:"] + [f"• {theme_icon(c['category'], '📦')} {c['category']} — {c['count']}" for c in big]
+
+
+def _merge_all(merge: dict[str, str]) -> int:
+    """Вливает папки друг в друга вместе с правилами каналов и тем. Возвращает, сколько постов переехало."""
+    moved = 0
+    for src, dst in merge.items():
+        moved += db.merge_categories(src, dst, lock_items=False)
+        assistant._drop_if_empty(src)
+    for get, put in ((_channel_rules, _channel_rules_set), (_topic_rules, _topic_rules_set)):
+        rules = get()
+        new = {k: merge.get(v, v) for k, v in rules.items()}
+        if new != rules:
+            put(new)
+    _note_gone(n for n in merge if not db.get_category_row(n))
+    return moved
+
+
+async def web_sort(uid: int, body: dict) -> dict:
+    """Готовая раскладка одним разом (владелец, POST /a/<token>/edit/sort): merge {папка: куда влить},
+    moves {папка: [id]}, path {папка: где лежит}, gone [имена, которые больше не заводить].
+    Посты и папки под замком не трогает; в чат уходит отчёт с «↩️ Отменить»."""
+    def names(d):
+        return {str(k).strip(): v for k, v in (d if isinstance(d, dict) else {}).items()
+                if 0 < len(str(k).strip()) <= 60 and "/" not in str(k)}
+    merge = {k: str(v).strip() for k, v in names(body.get("merge")).items()}
+    path = {k: str(v).strip().strip("/") for k, v in names(body.get("path")).items()}
+    moves = {k: [int(i) for i in v if str(i).isdigit()] for k, v in names(body.get("moves")).items() if isinstance(v, list)}
+    have = set(_existing_category_names())
+    bad = sorted({d for d in [*merge.values(), *moves] if d not in have and d not in path}
+                 | {n for n, p in path.items() if len(foldertidy._segs(p)) > foldertidy.MAX_LEVEL}
+                 | {s for s, d in merge.items() if s == d or d in merge})
+    if bad or not (merge or path or moves):
+        return {"ok": False, "bad": bad}
+
+    def locked(name):
+        row = db.get_category_row(name)
+        return bool(row and (row["locked"] or db.folder_locked((row["group"] or "").strip("/"))))
+    merge = {s: d for s, d in merge.items() if s in have and not locked(s) and not locked(d)}
+    was, done = len(db.get_categories()), {"n": 0}
+
+    def apply():
+        filled = db.filled_folders()
+        for name, p in path.items():
+            if not locked(name):
+                db.ensure_category(name)
+                db.set_category_path(name, p)
+        for name, ids in moves.items():
+            for iid in ids:
+                it = db.get_item(iid)
+                if it and not it["locked"] and it["category"] != name and not locked(name) and not locked(it["category"]):
+                    db.update_item_category(iid, name)
+                    done["n"] += 1
+        done["n"] += _merge_all(merge)
+        for name in path:
+            assistant._drop_if_empty(name)
+        db.drop_emptied_folders(filled)
+        db.set_setting("last_subfolders", str(int(time.time())))
+        return [f"🗂 Разложил папки по темам: было {was}, стало {len(db.get_categories())}.",
+                f"Ни один пост не удалён, {done['n']} переехали на свои места."]
+    lines, changed, key = _apply_with_undo(apply, [])
+    _note_gone(str(n)[:60] for n in (body.get("gone") or []) if isinstance(n, str))
+    if changed:
+        await client.send_message(uid, "\n".join(lines) + "\n\nВернуть как было — «↩️ Отменить» (неделю).",
+                                  buttons=_applied_buttons(key), parse_mode=None, silent=True)
+    return {"ok": True, "changed": changed, "moved": done["n"], "folders": len(db.get_categories())}
 
 
 COMPACT_AUTO_FROM = 80   # столько подпапок руками не заводят — это следы старой автосортировки
@@ -5032,6 +5106,8 @@ async def on_callback(event):
             return
         moved = db.merge_categories(src, dst, lock_items=db.should_lock("move"))
         _maybe_cleanup()
+        if not db.get_category_row(src):
+            _note_gone([src])
         if moved:
             await event.answer(f"🔀 Объединено {moved} эл. в «{dst}»")
         else:
@@ -10303,7 +10379,7 @@ async def health_http() -> None:
                      get_bot_username=lambda: BOT_USERNAME, send_item=send_item_to_chat,
                      get_unseen=unseen_ids, mark_seen=mark_seen, get_share=get_share, get_dead=dead_links,
                      get_mirror=lambda iid: (BACKUP_CHANNEL_ID, mirror_ids(iid)),
-                     edit={"move": web_move, "rename": web_rename, "trash": web_trash, "remind": web_remind,
+                     edit={"move": web_move, "sort": web_sort, "rename": web_rename, "trash": web_trash, "remind": web_remind,
                            "unlock": web_unlock, "brief": article_brief_for, "similar": similar_items,
                            "add": web_add, "aistats": _cat.usage_snapshot,
                            "pv_unlock": web_private_unlock, "translate": translate_item,

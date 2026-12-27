@@ -683,6 +683,8 @@ def setup(app, *, get_client, activate_user, get_icons, smart_search, get_bot_us
             n = edit["move"](ids, str(body.get("to") or ""))
             locked = [i for i in ids if (db.get_item(i) or {}).get("locked")]
             return web.json_response({"done": n, "locked": locked})
+        if op == "sort" and edit.get("sort"):
+            return web.json_response(await edit["sort"](uid, body))
         if op == "cleanup" and edit.get("cleanup"):
             return web.json_response({"items": await asyncio.to_thread(edit["cleanup"])})
         if op == "cleanup_keep" and ids and edit.get("cleanup_keep"):
