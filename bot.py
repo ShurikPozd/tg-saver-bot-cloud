@@ -93,6 +93,7 @@ from keyboards import (
     confirm_delete_keyboard,
     confirm_keyboard,
     quick_actions_keyboard,
+    quick_fav_button,
     trash_keyboard,
     settings_keyboard,
     SETTINGS_MAIN,
@@ -2407,7 +2408,7 @@ _SETTINGS_NOTES = {
     "photo_vision": "смотрю, что на картинке, если подписи мало",
     "audio_vision": "слушаю голосовые и речь в видео",
     "link_enrich": "узнаю название и описание по ссылке",
-    "quick_actions": "«Переместить», «Название», «Теги» сразу после сохранения",
+    "quick_actions": "«В избранное», «Переместить», «Название», «Теги» сразу после сохранения",
     "dedup_check": "предупреждаю, если такое уже есть в архиве",
     "link_check": "каждую ночь бот проверяет часть сохранённых ссылок (весь архив — примерно за неделю); если страница удалена, пост помечается «🪦 ссылка умерла» и пишет тебе — а сохранённый текст статьи остаётся",
     "article_text": "для постов со ссылкой бот один раз забирает текст статьи: поиск находит её по содержимому, а текст остаётся, даже если сайт её удалит (ИИ не тратится)",
@@ -5624,6 +5625,28 @@ async def on_callback(event):
 
     if data_s.startswith("lcfold:"):
         await show_folder_page(event, data_s.split(":", 1)[1].strip("/"))
+        return
+
+    if data_s.startswith("qfav:"):   # звёздочка прямо под «Сохранено в …»: меняется только она
+        try:
+            item_id = int(data_s.split(":", 1)[1])
+        except ValueError:
+            return
+        item = db.get_item(item_id)
+        if not item:
+            await event.answer("Пост не найден", alert=True)
+            return
+        on = item_id not in db.favorites()
+        db.set_favorite(item_id, on)
+        await event.answer("⭐ Добавил в избранное" if on else "Убрал из избранного")
+        try:
+            msg = await event.get_message()
+            rows = [[quick_fav_button(item_id, on) if b.data == event.data else Button.inline(b.text, data=b.data)
+                     for b in row if b.data] for row in (getattr(msg, "buttons", None) or [])]
+            rows = [r for r in rows if r] or quick_actions_keyboard(item_id, item["category"], on)
+            await event.edit(buttons=rows)
+        except Exception:
+            logger.debug("Звёздочка под постом не перерисована", exc_info=True)
         return
 
     if data_s.startswith("fav:"):

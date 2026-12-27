@@ -507,10 +507,15 @@ def confirm_keyboard():
     return [[Button.inline("✅ Сохранено!", data="noop")]]
 
 
-def quick_actions_keyboard(item_id: int, category: str):
+def quick_fav_button(item_id: int, fav: bool = False):
+    return Button.inline("⭐ В избранном" if fav else "☆ В избранное", data=f"qfav:{item_id}")
+
+
+def quick_actions_keyboard(item_id: int, category: str, fav: bool = False):
     return [
-        [Button.inline("📂 Переместить", data=f"move:{item_id}"), Button.inline("✏️ Название", data=f"renitem:{item_id}")],
-        [Button.inline("🏷 Теги", data=f"itag:{item_id}"), Button.inline("📄 Открыть пост", data=f"view:{item_id}")],
+        [quick_fav_button(item_id, fav), Button.inline("📂 Переместить", data=f"move:{item_id}")],
+        [Button.inline("✏️ Название", data=f"renitem:{item_id}"), Button.inline("🏷 Теги", data=f"itag:{item_id}")],
+        [Button.inline("📄 Открыть пост", data=f"view:{item_id}")],
     ]
 
 

@@ -15,7 +15,7 @@ import database as db  # noqa: E402
 import foldertidy as ft  # noqa: E402
 import imghash  # noqa: E402
 import keyboards as kb  # noqa: E402
-from test_features13 import UID, Base, _rows  # noqa: E402
+from test_features13 import UID, Base, Ev, _rows  # noqa: E402
 
 
 def cat(name, count, group="", **kw):
@@ -145,6 +145,29 @@ class ArchiveTests(Base):
         self.post("Моды", "Большой мод для Skyrim добавляет новые квесты и подземелья")
         a = self.post("Другое", "Вышел мод для Skyrim с новыми квестами")
         self.assertIn("Моды", _rows(self.press(f"move:{a}")[-1][2])[0][0])
+
+    def test_star_right_under_saved_message(self):
+        a = self.post("Игры", "GTA 6")
+        rows = [[kb.Button.inline("→ Моды", data=f"mvset:{a}:Моды")]] + kb.quick_actions_keyboard(a, "Игры")
+        data = [d for _t, d in _rows(rows)]
+        self.assertEqual(data[1:], [f"qfav:{a}", f"move:{a}", f"renitem:{a}", f"itag:{a}", f"view:{a}"])
+
+        class B:
+            def __init__(self, text, d):
+                self.text, self.data = text, d.encode()
+
+        class M:
+            buttons = [[B(t, d)] for t, d in _rows(rows)]
+
+        async def get_message(_self):
+            return M
+        with mock.patch.object(Ev, "get_message", get_message, create=True):
+            after = _rows(self.press(f"qfav:{a}")[-1][2])
+            self.assertEqual(db.favorites(), [a])
+            self.assertEqual([d for _t, d in after], data)               # подсказки папок остались на месте
+            self.assertIn(("⭐ В избранном", f"qfav:{a}"), after)
+            self.assertIn(("☆ В избранное", f"qfav:{a}"), _rows(self.press(f"qfav:{a}")[-1][2]))
+            self.assertEqual(db.favorites(), [])
 
     def test_question_button_only_when_there_is_question(self):
         def labels():
